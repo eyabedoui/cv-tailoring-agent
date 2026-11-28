@@ -1,7 +1,7 @@
 """
 Per-session CV upload: validation, cleaning and storage.
 
-An uploaded CV is untrusted input. It is limited to plain text (.md or .txt),
+An uploaded CV is untrusted input. Text from Markdown, plain text, and PDF files is
 size-capped, stripped of HTML tags, control characters and zero-width characters,
 and stored in a per-session folder so one chat never sees another chat's CV.
 The agent reads it through the normal read_master_cv tool, whose result is
@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import re
 import shutil
+from io import BytesIO
 from pathlib import Path
 
 from agent.config import SANDBOX_DIR
 
-ALLOWED_SUFFIXES = (".md", ".txt")
+ALLOWED_SUFFIXES = (".md", ".txt", ".pdf")
 MAX_UPLOAD_BYTES = 100_000
+MAX_PDF_BYTES = 5_000_000
 MAX_CV_CHARS = 20_000
 MIN_CV_CHARS = 50
 
@@ -41,18 +43,44 @@ def clean_cv_text(raw: str) -> str:
     return text.strip()[:MAX_CV_CHARS]
 
 
+def _extract_pdf_text(data: bytes) -> str:
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(BytesIO(data))
+        if reader.is_encrypted:
+            raise CvUploadError("The PDF is password-protected. Upload an unlocked copy.")
+        return "\n".join(page.extract_text() or "" for page in reader.pages)
+    except CvUploadError:
+        raise
+    except Exception:
+        raise CvUploadError(
+            "The PDF could not be read. Export a new PDF or upload a .md or .txt copy."
+        ) from None
+
+
 def validate_upload(filename: str, data: bytes) -> str:
     """Return the cleaned CV text, or raise CvUploadError."""
     name = (filename or "").lower()
     if not name.endswith(ALLOWED_SUFFIXES):
-        raise CvUploadError("Only .md or .txt CV files are accepted (PDF and Word are not supported yet).")
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise CvUploadError(f"The file is too large (limit {MAX_UPLOAD_BYTES // 1000} KB).")
-    try:
-        raw = data.decode("utf-8")
-    except UnicodeDecodeError:
-        raise CvUploadError("The file is not valid UTF-8 text.") from None
+        raise CvUploadError("Upload a .md, .txt, or text-based .pdf CV.")
+    is_pdf = name.endswith(".pdf")
+    size_limit = MAX_PDF_BYTES if is_pdf else MAX_UPLOAD_BYTES
+    if len(data) > size_limit:
+        raise CvUploadError(f"The file is too large (limit {size_limit // 1000} KB).")
+    if is_pdf:
+        raw = _extract_pdf_text(data)
+    else:
+        try:
+            raw = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise CvUploadError("The file is not valid UTF-8 text.") from None
     text = clean_cv_text(raw)
+    if is_pdf and not text:
+        raise CvUploadError(
+            "The PDF has no extractable text. If it is a scan, run OCR first "
+            "or upload a .md or .txt copy."
+        )
     if len(text) < MIN_CV_CHARS:
         raise CvUploadError("The file is almost empty. Please attach your full CV as text.")
     return text

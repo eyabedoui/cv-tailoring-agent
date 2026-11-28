@@ -16,7 +16,7 @@ def test_browser_search_step_limit():
     source = CLIENTS_FILE.read_text(encoding="utf-8")
 
     assert re.search(
-        r"agent\.run\(\s*max_steps\s*=\s*20\s*,\s*timeout\s*=\s*120\s*\)",
+        r"asyncio\.wait_for\(\s*agent\.run\(\s*max_steps\s*=\s*20\s*\)\s*,\s*timeout\s*=\s*120\s*\)",
         source,
     )
 
@@ -25,6 +25,6 @@ def test_browser_submission_step_limit():
     source = CLIENTS_FILE.read_text(encoding="utf-8")
 
     assert re.search(
-        r"agent\.run\(\s*max_steps\s*=\s*10\s*,\s*timeout\s*=\s*60\s*\)",
+        r"asyncio\.wait_for\(\s*agent\.run\(\s*max_steps\s*=\s*10\s*\)\s*,\s*timeout\s*=\s*60\s*\)",
         source,
     )

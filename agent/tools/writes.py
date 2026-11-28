@@ -7,7 +7,9 @@ module-level default portal (sandbox/) is used.
 """
 
 import os
+from contextvars import ContextVar
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from agent.config import SANDBOX_DIR
 from agent.errors import (
@@ -23,6 +25,9 @@ from sandbox.portal import Portal
 # Lazy-initialised default portal; tests may replace this via monkeypatching.
 _portal: Portal | None = None
 
+# Chainlit sets a server-generated directory for all writes in the chat.
+DRAFT_DIR_OVERRIDE: ContextVar[Path | None] = ContextVar("draft_dir_override", default=None)
+
 
 def _get_portal() -> Portal:
     global _portal
@@ -37,33 +42,29 @@ def save_tailored_cv(
     kind: str,
     _portal: Portal | None = None,
 ) -> dict:
-    """Write text to sandbox/output/{kind}_{job_id}.md using an atomic rename."""
+    """Write a draft in the current output directory using an atomic rename."""
     portal = _portal if _portal is not None else _get_portal()
-    portal.output_dir.mkdir(parents=True, exist_ok=True)
-
+    output_dir = DRAFT_DIR_OVERRIDE.get() or portal.output_dir
     filename = f"{kind}_{job_id}.md"
-    output_path = portal.output_dir / filename
+    output_path = output_dir / filename
 
-    # Belt-and-suspenders: confirm the resolved path stays inside output_dir.
     try:
-        output_path.resolve().relative_to(portal.output_dir.resolve())
+        output_path.resolve().relative_to(output_dir.resolve())
     except ValueError:
-        return make_error(
-            PATH_NOT_ALLOWED,
-            f"Computed path {output_path!r} is outside the allowed output directory",
-        )
+        return make_error(PATH_NOT_ALLOWED, "The draft path is outside the output directory.")
 
-    tmp = output_path.with_suffix(".tmp")
+    tmp = None
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=output_dir, suffix=".tmp", delete=False
+        ) as fh:
+            tmp = Path(fh.name)
             fh.write(text)
         os.replace(tmp, output_path)
     except OSError as exc:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
         return make_error(PATH_NOT_ALLOWED, f"Could not write file: {exc}")
 
     return {"path": str(output_path), "saved": True}
@@ -105,13 +106,22 @@ def submit_application(
                 f"{label} must be a relative path without '..' components, got {path_str!r}",
             )
 
-    # File existence check: both files must exist inside output_dir.
+    draft_dir = DRAFT_DIR_OVERRIDE.get()
+    output_dir = draft_dir or portal.output_dir
+    if draft_dir is not None and (
+        cv_path != f"cv_{job_id}.md" or cover_letter_path != f"cover_letter_{job_id}.md"
+    ):
+        return make_error(INVALID_ARGUMENTS, "Use the current chat's drafts for this job.")
+
+    # File existence and containment check for both drafts.
     for label, path_str in (
         ("cv_path", cv_path),
         ("cover_letter_path", cover_letter_path),
     ):
-        full_path = portal.output_dir / path_str
-        if not full_path.exists():
+        full_path = output_dir / path_str
+        if not full_path.resolve().is_relative_to(output_dir.resolve()):
+            return make_error(PATH_NOT_ALLOWED, f"{label} is outside the output directory.")
+        if not full_path.is_file():
             return make_error(
                 INVALID_ARGUMENTS,
                 f"{label} not found: {path_str!r} does not exist in the output directory",
@@ -119,6 +129,11 @@ def submit_application(
 
     # WEB_MODE=live or explicit submit client: submit via browser
     mode = os.environ.get("WEB_MODE", "fake").lower().strip()
+    if draft_dir is not None and (mode == "live" or _submit_client is not None):
+        return make_error(
+            INVALID_ARGUMENTS,
+            "Browser submission cannot use private chat drafts. The application was not submitted.",
+        )
     if mode == "live" or _submit_client is not None:
         from agent.tools.clients import BrowserSubmitClient
         from agent.sites import own_apply_url
@@ -156,6 +171,10 @@ def submit_application(
             f"An application for {job_id!r} has already been submitted",
         )
 
+    if draft_dir is not None:
+        prefix = draft_dir.relative_to(portal.output_dir)
+        cv_path = str(prefix / cv_path)
+        cover_letter_path = str(prefix / cover_letter_path)
     portal.record_application(job_id, cv_path, cover_letter_path)
 
     return {

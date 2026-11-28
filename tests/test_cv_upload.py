@@ -1,6 +1,10 @@
 """Tests for the per-session CV upload (agent/cv_upload.py) and the read_master_cv override."""
 
+from io import BytesIO
+
 import pytest
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from agent import cv_upload
 from agent.cv_upload import CvUploadError, clean_cv_text, validate_upload
@@ -20,7 +24,51 @@ def test_accepts_md_and_txt():
     assert "Python" in validate_upload("CV.TXT", GOOD)
 
 
-@pytest.mark.parametrize("name", ["cv.pdf", "cv.docx", "cv", "cv.md.exe", ""])
+def _pdf_with_pages(*lines):
+    writer = PdfWriter()
+    for line in lines:
+        page = writer.add_blank_page(width=600, height=800)
+        if line:
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({
+                    NameObject("/F1"): DictionaryObject({
+                        NameObject("/Type"): NameObject("/Font"),
+                        NameObject("/Subtype"): NameObject("/Type1"),
+                        NameObject("/BaseFont"): NameObject("/Helvetica"),
+                    }),
+                }),
+            })
+            stream = DecodedStreamObject()
+            stream.set_data(f"BT /F1 12 Tf 20 700 Td ({line}) Tj ET".encode("ascii"))
+            page[NameObject("/Contents")] = stream
+    buffer = BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def test_saves_extracted_pdf_text_from_multiple_pages():
+    pdf = _pdf_with_pages(
+        "Alex Example has experience building Python and SQL pipelines.",
+        "Alex also writes automated tests with pytest.",
+    )
+    path = cv_upload.save_session_cv("pdf-session", "CV.PDF", pdf)
+    text = reads.read_master_cv(path)["text"]
+    assert "Python and SQL pipelines." in text
+    assert "automated tests with pytest." in text
+
+
+def test_unreadable_and_no_text_pdfs_preserve_existing_cv():
+    path = cv_upload.save_session_cv("pdf-session", "cv.md", GOOD)
+    for data, message in [
+        (b"%PDF-1.7 broken", "could not be read"),
+        (_pdf_with_pages(""), "no extractable text"),
+    ]:
+        with pytest.raises(CvUploadError, match=message):
+            cv_upload.save_session_cv("pdf-session", "cv.pdf", data)
+        assert path.read_text(encoding="utf-8") == GOOD.decode().strip()
+
+
+@pytest.mark.parametrize("name", ["cv.docx", "cv", "cv.md.exe", ""])
 def test_rejects_other_types(name):
     with pytest.raises(CvUploadError):
         validate_upload(name, GOOD)

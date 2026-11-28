@@ -54,6 +54,7 @@ class _FakeOpenAIModule:
     APIConnectionError = _FakeAPIConnectionError
     APITimeoutError = _FakeAPITimeoutError
     InternalServerError = _FakeInternalServerError
+    APIStatusError = type('APIStatusError', (Exception,), {})
 
     class OpenAI:
         def __init__(self, api_key=None):
@@ -1045,3 +1046,45 @@ def test_missing_usage_retains_budget_reservation(monkeypatch):
     assert budget.remaining_usd < 5.0
 
     mock_client.chat.completions.create.assert_called_once()
+
+
+def test_groq_uses_its_endpoint_model_and_key(monkeypatch):
+    from agent.config import GROQ_BASE_URL
+
+    monkeypatch.setenv("OPENAI_API_KEY", "not-this-key")
+    monkeypatch.setenv("GROQ_MODEL", "test-groq-model")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    with pytest.raises(EnvironmentError, match="GROQ_API_KEY"):
+        OpenAIModel(provider="groq")
+
+    monkeypatch.setenv("GROQ_API_KEY", "synthetic-groq-key")
+    factory = mock.Mock()
+    monkeypatch.setattr(_FAKE_OPENAI, "OpenAI", factory)
+    model = OpenAIModel(provider="groq")
+    factory.assert_called_once_with(api_key="synthetic-groq-key", base_url=GROQ_BASE_URL)
+
+    create = factory.return_value.chat.completions.create
+    create.side_effect = [
+        _make_response('{"type":"tool_call","tool_name":"read_master_cv","arguments":{}}'),
+        _make_response('{"type":"final","content":"A draft"}'),
+        _FakeAuthenticationError("synthetic provider error"),
+    ]
+    assert model.call_model([], [])["tool_name"] == "read_master_cv"
+    assert model.call_model([], [])["content"] == "A draft"
+    assert create.call_args.kwargs["model"] == "test-groq-model"
+    assert create.call_args.kwargs["response_format"] == {"type": "json_object"}
+    with pytest.raises(ModelUnavailableError, match="Groq.*GROQ_API_KEY"):
+        model.call_model([], [])
+
+
+def test_groq_retries_provider_json_validation_error():
+    client = mock.MagicMock()
+    error = _FakeBadRequestError("Groq rejected generated JSON")
+    error.code = "json_validate_failed"
+    client.chat.completions.create.side_effect = [
+        error,
+        _make_response('{"type":"final","content":"A draft"}'),
+    ]
+    model = OpenAIModel(client=client, provider="groq")
+    assert model.call_model([], [])["content"] == "A draft"
+    assert client.chat.completions.create.call_count == 2

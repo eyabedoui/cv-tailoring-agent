@@ -8,15 +8,15 @@ WEB_MODE env var selects the client:
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Protocol
 
-from agent.config import SANDBOX_DIR
+from agent.config import SANDBOX_DIR, web_mode
 from agent.errors import (
     INVALID_ARGUMENTS,
     PORTAL_DOWN,
     SITE_BLOCKED,
+    TIMEOUT,
     SITE_NOT_ALLOWED,
     make_error,
 )
@@ -93,7 +93,7 @@ class FakeSearchClient:
 # ---------------------------------------------------------------------------
 
 def _get_search_client() -> SearchClient:
-    mode = os.environ.get("WEB_MODE", "fake").lower().strip()
+    mode = web_mode()
     if mode == "live":
         from agent.tools.clients import BrowserSearchClient
         return BrowserSearchClient()
@@ -136,15 +136,24 @@ def find_jobs(query: str, site: str, _client: SearchClient | None = None) -> dic
         )
 
     # --- throttle + execute search (live mode only) ---
-    mode = os.environ.get("WEB_MODE", "fake").lower().strip()
+    try:
+        mode = web_mode() if _client is None else None
+    except ValueError as exc:
+        return make_error(INVALID_ARGUMENTS, str(exc))
     if mode == "live" and _client is None:
         from agent.tools.throttle import throttle
         from agent.sites import host_for
         throttle(host_for(site))
 
+    from agent.tools.clients import BrowserSearchBlockedError
+
     client = _client or _get_search_client()
     try:
         raw_results = client.search(query, site)
+    except BrowserSearchBlockedError as exc:
+        return make_error(SITE_BLOCKED, str(exc))
+    except TimeoutError:
+        return make_error(TIMEOUT, "Job search timed out.", retryable=True)
     except Exception as exc:
         return make_error(PORTAL_DOWN, f"Search failed: {exc}")
 

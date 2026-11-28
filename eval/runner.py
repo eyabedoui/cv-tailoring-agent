@@ -195,11 +195,14 @@ class ScriptedModel:
 
 
 def build_model(s: dict, kind: str):
-    """Build a model for a scenario run.  kind='fake' uses the scripted model; kind='real' uses OpenAI."""
+    """Build a model for a scenario run.  kind='fake' uses the scripted model; kind='real' uses the selected API provider."""
     if kind == "fake":
         return ScriptedModel(build_script(s), make_ctx(s), s.get("fake_final", "Finished."))
+    from agent.config import model_provider
     from agent.model import OpenAIModel
-    return OpenAIModel()
+
+    provider = "groq" if model_provider() == "groq" else "openai"
+    return OpenAIModel(provider=provider)
 
 
 # ------------------------------------------------------------- environment

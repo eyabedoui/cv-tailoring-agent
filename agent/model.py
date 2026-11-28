@@ -1,6 +1,6 @@
 
 """
-OpenAI model adapter for the CV-tailoring agent.
+Chat Completions adapter for OpenAI and Groq.
 
 Converts the loop's internal message/tool format to the OpenAI Chat
 Completions API and parses the response back into the loop's dict protocol.
@@ -15,6 +15,8 @@ from agent.config import (
     MODEL_MAX_TOKENS,
     MAX_RETRIES_PER_TOOL,
     DEFAULT_OPENAI_MODEL,
+    GROQ_BASE_URL,
+    groq_model_id,
 )
 from agent.prompts import SYSTEM_PROMPT, JSON_PROTOCOL_PROMPT
 from agent.budget import BudgetExceededError
@@ -26,45 +28,58 @@ _sleep = time.sleep
 
 
 class ModelUnavailableError(RuntimeError):
-    """Raised when the OpenAI API cannot be reached after retries."""
+    """Raised when the configured model cannot be used."""
     pass
 
 
 class OpenAIModel:
-    def __init__(self, model=None, client=None, budget=None):
-        self.model_id = (
-            model
-            or os.environ.get("CV_AGENT_MODEL")
-            or DEFAULT_OPENAI_MODEL
-        )
+    def __init__(self, model=None, client=None, budget=None, *, provider="openai"):
+        if provider not in ("openai", "groq"):
+            raise ValueError("Provider must be openai or groq.")
+        self.provider = provider
+        self.provider_name = {"openai": "OpenAI", "groq": "Groq"}[provider]
+        self.key_name = f"{provider.upper()}_API_KEY"
+        self.model_setting = f"{provider.upper()}_MODEL"
+        legacy_model = os.environ.get("CV_AGENT_MODEL", "").strip()
+        if legacy_model.lower() in ("openai", "groq", "fake"):
+            legacy_model = ""
+        if provider == "groq":
+            default_model = groq_model_id()
+        else:
+            default_model = os.environ.get("OPENAI_MODEL", "").strip() or legacy_model or DEFAULT_OPENAI_MODEL
+        self.model_id = model or default_model
         self.budget = budget
-
-        # Set to True after the API rejects response_format.
         self._skip_response_format = False
 
         if client is not None:
             self._client = client
             return
 
-        api_key = os.environ.get("OPENAI_API_KEY")
+        api_key = os.environ.get(self.key_name, "").strip()
         if not api_key:
-            raise EnvironmentError(
-                "OPENAI_API_KEY environment variable is not set. "
-                "Add it to your .env file or export it before running."
-            )
+            raise EnvironmentError(f"Set {self.key_name} in your environment or .env file.")
 
         try:
             import openai
-            self._client = openai.OpenAI(api_key=api_key)
         except ImportError as exc:
-            raise ImportError(
-                "The 'openai' package is required. "
-                "Run: pip install openai"
-            ) from exc
+            raise ImportError("Install the 'openai' package to use the model adapter.") from exc
+
+        options = {"base_url": GROQ_BASE_URL} if provider == "groq" else {}
+        self._client = openai.OpenAI(api_key=api_key, **options)
+
+    def _prices(self) -> tuple[float, float]:
+        from agent import config
+
+        if self.provider == "groq":
+            return (
+                float(os.environ.get("GROQ_PRICE_PER_MTOK_INPUT", config.GROQ_PRICE_PER_MTOK_INPUT)),
+                float(os.environ.get("GROQ_PRICE_PER_MTOK_OUTPUT", config.GROQ_PRICE_PER_MTOK_OUTPUT)),
+            )
+        return config.PRICE_PER_MTOK_INPUT, config.PRICE_PER_MTOK_OUTPUT
 
     def call_model(self, messages: list[dict], tools: list[dict]) -> dict:
         """
-        Call the OpenAI API and return a loop-protocol response dict.
+        Call the configured provider and return a loop-protocol response dict.
 
         Returns one of:
             {"type": "tool_call", "tool_name": ..., "arguments": ..., "usage": ...}
@@ -91,13 +106,15 @@ class OpenAIModel:
 
         response = self._call_with_retries(api_messages)
 
+        if not response.choices:
+            raise ModelUnavailableError(f"{self.provider_name} returned no completion choices.")
         choice = response.choices[0]
         raw = choice.message.content or ""
         finish_reason = choice.finish_reason
 
         usage = {
-            "input_tokens": response.usage.prompt_tokens,
-            "output_tokens": response.usage.completion_tokens,
+            "input_tokens": getattr(response.usage, "prompt_tokens", 0) or 0,
+            "output_tokens": getattr(response.usage, "completion_tokens", 0) or 0,
         }
 
         if not raw or finish_reason == "length":
@@ -144,15 +161,12 @@ class OpenAIModel:
                             "Paid request blocked."
                         )
 
-                    from agent.config import (
-                        PRICE_PER_MTOK_INPUT,
-                        PRICE_PER_MTOK_OUTPUT,
-                    )
+                    input_price, output_price = self._prices()
 
                     # Missing pricing must block paid requests.
                     if (
-                        PRICE_PER_MTOK_INPUT <= 0
-                        or PRICE_PER_MTOK_OUTPUT <= 0
+                        input_price <= 0
+                        or output_price <= 0
                     ):
                         raise ValueError(
                             "API pricing is not configured. "
@@ -164,8 +178,8 @@ class OpenAIModel:
                         messages=api_messages,
                         model=self.model_id,
                         max_output_tokens=MODEL_MAX_TOKENS,
-                        input_price_per_mtok=PRICE_PER_MTOK_INPUT,
-                        output_price_per_mtok=PRICE_PER_MTOK_OUTPUT,
+                        input_price_per_mtok=input_price,
+                        output_price_per_mtok=output_price,
                     )
 
                     # Reserve the estimated cost.
@@ -181,15 +195,15 @@ class OpenAIModel:
                 if self.budget is not None:
                     if response.usage is None:
                         raise ModelUnavailableError(
-                            "OpenAI returned no usage information. "
+                            f"{self.provider_name} returned no usage information. "
                             "The budget reservation is retained."
                         )
 
                     actual_cost = calculate_token_cost(
                         input_tokens=response.usage.prompt_tokens,
                         output_tokens=response.usage.completion_tokens,
-                        input_price_per_mtok=PRICE_PER_MTOK_INPUT,
-                        output_price_per_mtok=PRICE_PER_MTOK_OUTPUT,
+                        input_price_per_mtok=input_price,
+                        output_price_per_mtok=output_price,
                     )
 
                     self.budget.settle(
@@ -201,6 +215,13 @@ class OpenAIModel:
 
             except openai.BadRequestError as exc:
                 if (
+                    self.provider == "groq"
+                    and getattr(exc, "code", None) == "json_validate_failed"
+                    and attempt < MAX_RETRIES_PER_TOOL
+                ):
+                    continue
+
+                if (
                     not self._skip_response_format
                     and "response_format" in str(exc).lower()
                 ):
@@ -209,15 +230,14 @@ class OpenAIModel:
                     continue
 
                 raise ModelUnavailableError(
-                    "OpenAI rejected the request. "
-                    "Check your inputs."
+                    f"{self.provider_name} rejected the request. "
+                    f"Check {self.model_setting} and your inputs."
                 ) from exc
 
             except openai.AuthenticationError as exc:
                 # Never retry authentication errors.
                 raise ModelUnavailableError(
-                    "OpenAI authentication failed. "
-                    "Check your OPENAI_API_KEY."
+                    f"{self.provider_name} authentication failed. Check {self.key_name}."
                 ) from exc
 
             except openai.RateLimitError as exc:
@@ -238,9 +258,8 @@ class OpenAIModel:
                     )
                 ):
                     raise ModelUnavailableError(
-                        "OpenAI account has no credits or quota left. "
-                        "Add credits in the OpenAI billing settings, "
-                        "then try again."
+                        f"{self.provider_name} account has no credits or quota left. "
+                        f"Check {self.provider_name} billing settings, then try again."
                     ) from exc
 
                 if attempt < MAX_RETRIES_PER_TOOL:
@@ -252,7 +271,7 @@ class OpenAIModel:
                     continue
 
                 raise ModelUnavailableError(
-                    "OpenAI API unavailable after retries. "
+                    f"{self.provider_name} API unavailable after retries. "
                     "Check your connection and rate limits."
                 ) from exc
 
@@ -270,12 +289,18 @@ class OpenAIModel:
                     continue
 
                 raise ModelUnavailableError(
-                    "OpenAI API unavailable after retries. "
+                    f"{self.provider_name} API unavailable after retries. "
                     "Check your connection and rate limits."
                 ) from exc
 
+            except openai.APIStatusError as exc:
+                raise ModelUnavailableError(
+                    f"{self.provider_name} API request failed (HTTP {exc.status_code}). "
+                    f"Check {self.key_name} and {self.model_setting}."
+                ) from exc
+
         raise ModelUnavailableError(
-            "OpenAI API unavailable after retries."
+            f"{self.provider_name} API unavailable after retries."
         )
 
 

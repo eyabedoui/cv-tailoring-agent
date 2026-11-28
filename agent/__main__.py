@@ -20,7 +20,8 @@ from agent.cli import (
 from agent.fake_model import FakeModel
 from agent.logger import AgentLogger
 from agent.loop import AgentLoop
-from agent.model import ModelUnavailableError
+from agent.model import ModelUnavailableError, OpenAIModel
+from agent.config import MODEL_PROVIDER_OVERRIDE, model_provider
 from agent.sites import own_job_url
 from agent.budget import BudgetTracker
 
@@ -223,8 +224,8 @@ def _build_parser():
     parser.add_argument(
         "--model",
         choices=["openai", "groq", "fake"],
-        default="openai",
-        help="Model backend (default: openai).",
+        default=None,
+        help="Model backend (defaults to CV_AGENT_MODEL or openai).",
     )
 
     return parser
@@ -262,31 +263,20 @@ def main(argv=None):
             for v in values
         ]
 
-    # Select the model backend.
-    if args.model == "fake":
+    provider = args.model or model_provider()
+    if provider not in ("openai", "groq", "fake"):
+        # Legacy CV_AGENT_MODEL values were OpenAI model IDs.
+        provider = "openai"
+
+    if provider == "fake":
         model = FakeModel(FAKE_WALKTHROUGH_RESPONSES)
-
-    elif args.model == "groq":
-        from agent.groq_model import GroqModel
-
-        budget_limit = float(
-            os.environ.get("GROQ_API_BUDGET_USD", "0")
-        )
-
-        budget = BudgetTracker(limit_usd=budget_limit)
-
-        model = GroqModel(budget=budget)
-
     else:
-        from agent.model import OpenAIModel
-
-        budget_limit = float(
-            os.environ.get("API_BUDGET_USD", "0")
-        )
-
-        budget = BudgetTracker(limit_usd=budget_limit)
-
-        model = OpenAIModel(budget=budget)
+        budget_key = "GROQ_API_BUDGET_USD" if provider == "groq" else "API_BUDGET_USD"
+        try:
+            budget = BudgetTracker(limit_usd=float(os.environ.get(budget_key, "0")))
+            model = OpenAIModel(provider=provider, budget=budget)
+        except (OSError, ImportError, ValueError) as exc:
+            parser.error(str(exc))
 
     # Build the initial user request.
     if args.request:
@@ -308,6 +298,7 @@ def main(argv=None):
         checkpoint=checkpoint,
     )
 
+    provider_token = MODEL_PROVIDER_OVERRIDE.set(provider)
     try:
         result = agent.run(
             initial_messages=[
@@ -321,6 +312,9 @@ def main(argv=None):
     except ModelUnavailableError as exc:
         print(f"Model unavailable: {exc}")
         sys.exit(2)
+
+    finally:
+        MODEL_PROVIDER_OVERRIDE.reset(provider_token)
 
     print("\n--- Agent finished ---")
     print(f"Answer     : {result['answer']}")

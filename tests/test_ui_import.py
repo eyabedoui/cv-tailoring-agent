@@ -26,3 +26,40 @@ def test_app_imports():
     # The module must expose the Chainlit lifecycle handlers
     assert hasattr(mod, "on_chat_start")
     assert hasattr(mod, "on_message")
+
+
+def test_chainlit_model_selection(monkeypatch):
+    pytest.importorskip("chainlit")
+    from agent.fake_model import FakeModel
+    from ui import app
+
+    monkeypatch.delenv("CV_AGENT_MODEL", raising=False)
+    model, warning = app._build_model()
+    assert isinstance(model, FakeModel)
+    assert warning is None
+    for _ in range(2):
+        assert model.call_model([], [])["content"]
+
+    monkeypatch.setenv("CV_AGENT_MODEL", "openai")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert "OPENAI_API_KEY" in app._build_model()[1]
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    monkeypatch.setattr(app, "OpenAIModel", lambda model: model)
+    assert app._build_model() == (app.DEFAULT_OPENAI_MODEL, None)
+
+
+def test_chainlit_groq_selection_requires_groq_key(monkeypatch):
+    pytest.importorskip("chainlit")
+    from ui import app
+
+    monkeypatch.setenv("CV_AGENT_MODEL", "Groq")
+    monkeypatch.setenv("OPENAI_API_KEY", "unused")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    model, warning = app._build_model()
+    assert model is None and "GROQ_API_KEY" in warning
+
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.setattr(app, "OpenAIModel", lambda *, provider: provider)
+    assert app._build_model() == ("groq", None)

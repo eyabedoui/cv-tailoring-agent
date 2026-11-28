@@ -16,11 +16,12 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable
 
-from agent.config import SANDBOX_DIR
+from agent.config import SANDBOX_DIR, model_provider, web_mode
 from agent.errors import (
     make_error,
     NOT_FOUND,
     EMPTY_POSTING,
+    INVALID_ARGUMENTS,
     SITE_NOT_ALLOWED,
 )
 from agent.posting_cleaner import clean_posting
@@ -35,6 +36,12 @@ _cv_path: Path | None = None
 
 # Per-session override (set by the chat UI for an uploaded CV; None = sandbox master_cv.md).
 CV_PATH_OVERRIDE: ContextVar[Path | None] = ContextVar("cv_path_override", default=None)
+
+
+# Scoped to the current chat operation and keyed by the selected URL.
+JOB_POSTING_OVERRIDE: ContextVar[tuple[str, str] | None] = ContextVar(
+    "job_posting_override", default=None
+)
 
 
 def _get_client():
@@ -474,6 +481,63 @@ def parse_posting(
 # read_job_posting
 # ---------------------------------------------------------------------------
 
+def fetch_job_posting(url: str, _client=None) -> dict:
+    """Fetch raw posting content for a URL already checked against the allowlist."""
+    # -------------------------------------------------------
+    # Live-mode request throttling
+    # -------------------------------------------------------
+
+    try:
+        mode = web_mode() if _client is None else None
+    except ValueError as exc:
+        return make_error(INVALID_ARGUMENTS, str(exc))
+
+    if mode == "live" and _client is None:
+
+        from agent.tools.throttle import throttle
+        from urllib.parse import urlparse
+
+        throttle(urlparse(url).netloc)
+
+    # -------------------------------------------------------
+    # Fetch posting
+    # -------------------------------------------------------
+
+    if _client is not None:
+        client = _client
+    elif model_provider() == "groq":
+        from agent.tools.clients import FirecrawlPostingClient
+
+        client = FirecrawlPostingClient()
+    else:
+        client = _get_client()
+
+    result = client.fetch(url)
+
+    # -------------------------------------------------------
+    # Live-mode usage logging
+    # -------------------------------------------------------
+
+    if mode == "live" and _client is None:
+
+        from agent.tools.usage_log import log_usage
+        from urllib.parse import urlparse
+
+        status = (
+            "success"
+            if "error" not in result
+            else result["error"]
+        )
+
+        log_usage(
+            "read_job_posting",
+            urlparse(url).netloc,
+            status,
+        )
+
+    return result
+
+
 def read_job_posting(url: str, _client=None) -> dict:
     """
     Fetch a job posting and return its structured data.
@@ -503,52 +567,11 @@ def read_job_posting(url: str, _client=None) -> dict:
                 f"URL is not from an allowed site. Allowed sites: {names}.",
             )
 
-    # -------------------------------------------------------
-    # Live-mode request throttling
-    # -------------------------------------------------------
-
-    import os as _os
-
-    mode = _os.environ.get(
-        "WEB_MODE",
-        "fake",
-    ).lower().strip()
-
-    if mode == "live" and _client is None:
-
-        from agent.tools.throttle import throttle
-        from urllib.parse import urlparse
-
-        throttle(urlparse(url).netloc)
-
-    # -------------------------------------------------------
-    # Fetch posting
-    # -------------------------------------------------------
-
-    client = _client if _client is not None else _get_client()
-
-    result = client.fetch(url)
-
-    # -------------------------------------------------------
-    # Live-mode usage logging
-    # -------------------------------------------------------
-
-    if mode == "live" and _client is None:
-
-        from agent.tools.usage_log import log_usage
-        from urllib.parse import urlparse
-
-        status = (
-            "success"
-            if "error" not in result
-            else result["error"]
-        )
-
-        log_usage(
-            "read_job_posting",
-            urlparse(url).netloc,
-            status,
-        )
+    override = JOB_POSTING_OVERRIDE.get()
+    if _client is None and override is not None and override[0] == url:
+        result = {"markdown": override[1]}
+    else:
+        result = fetch_job_posting(url, _client)
 
     # -------------------------------------------------------
     # Handle client errors

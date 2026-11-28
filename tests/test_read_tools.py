@@ -305,3 +305,49 @@ def test_check_format_ok_for_real_master_cv():
     cv_text = read_master_cv()["text"]
     result = check_format(cv_text)
     assert result["ok"] is True
+
+
+def test_job_posting_override_is_used_only_for_selected_url(monkeypatch):
+    from agent.tools import reads
+
+    selected = "https://www.keejob.com/jobs/selected"
+    other = "https://www.keejob.com/jobs/other"
+    calls = []
+
+    def fetch(url, client=None):
+        calls.append(url)
+        return {"markdown": "# Fetched job\n\n## Description\nContent from the client."}
+
+    monkeypatch.setattr(reads, "fetch_job_posting", fetch)
+    token = reads.JOB_POSTING_OVERRIDE.set(
+        (selected, "# Selected job\n\n## Description\nContent saved by the chat.")
+    )
+    try:
+        assert reads.read_job_posting(selected)["text"] == "Content saved by the chat."
+        assert reads.read_job_posting(other)["text"] == "Content from the client."
+        assert "error" in reads.read_job_posting("https://example.org/jobs/selected")
+    finally:
+        reads.JOB_POSTING_OVERRIDE.reset(token)
+
+    assert reads.read_job_posting(selected)["text"] == "Content from the client."
+    assert calls == [other, selected]
+
+
+def test_groq_posting_fetch_uses_firecrawl_with_no_cached_fixture_fallback(monkeypatch):
+    from agent.tools import clients, reads, throttle, usage_log
+
+    monkeypatch.setenv("CV_AGENT_MODEL", "groq")
+    monkeypatch.delenv("WEB_MODE", raising=False)
+    monkeypatch.setattr(reads, "_client_instance", object())
+    monkeypatch.setattr(throttle, "throttle", lambda host: None)
+    monkeypatch.setattr(usage_log, "log_usage", lambda *args: None)
+
+    class Firecrawl:
+        def fetch(self, url):
+            return {"markdown": "# Fetched with Firecrawl", "url": url}
+
+    monkeypatch.setattr(clients, "FirecrawlPostingClient", Firecrawl)
+    url = "https://www.keejob.com/jobs/selected"
+    assert reads.fetch_job_posting(url)["markdown"] == "# Fetched with Firecrawl"
+    monkeypatch.setenv("WEB_MODE", "replay")
+    assert "WEB_MODE=live" in reads.fetch_job_posting(url)["message"]

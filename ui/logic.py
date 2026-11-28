@@ -178,9 +178,9 @@ def parse_slash_command(text: str) -> tuple[str | None, str]:
 # Output-file listing
 # ---------------------------------------------------------------------------
 
-def get_output_files() -> list[str]:
+def get_output_files(output_dir: Path | None = None) -> list[str]:
     """List generated CV and cover-letter files in the sandbox output directory."""
-    output_dir = Path(SANDBOX_DIR) / "output"
+    output_dir = output_dir if output_dir is not None else Path(SANDBOX_DIR) / "output"
     if not output_dir.exists():
         return []
     files: list[str] = []

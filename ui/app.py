@@ -15,23 +15,36 @@ import asyncio
 import concurrent.futures
 import contextvars
 import os
+import re
+from uuid import uuid4
 from pathlib import Path
 
 import chainlit as cl
 
 from agent.chat_checkpoint import ChatCheckpoint
-from agent.config import CHECKPOINT_TIMEOUT_SECONDS
+from agent.config import (
+    CHECKPOINT_TIMEOUT_SECONDS,
+    DEFAULT_OPENAI_MODEL,
+    MAX_STEPS_PER_SESSION,
+    SANDBOX_DIR,
+    model_provider,
+    web_mode,
+)
+from agent.fake_model import FakeModel
 from agent.cv_upload import (
     CvUploadError,
+    MAX_PDF_BYTES,
     delete_session_cv,
     save_session_cv,
 )
 from agent.logger import AgentLogger
+from agent.model import OpenAIModel
 from agent.session import Session
 from agent.tools.reads import (
     CV_PATH_OVERRIDE,
     JOB_POSTING_OVERRIDE,
 )
+from agent.tools.writes import DRAFT_DIR_OVERRIDE
 from ui.logic import (
     APPROVAL_PENDING_REPLY,
     check_credentials,
@@ -52,16 +65,16 @@ _WELCOME = """
 Welcome! I'm your **CV-tailoring agent**.
 
 **What I can do:**
-- Search Keejob for job opportunities
-- Read selected job postings using Firecrawl
+- Search Tanitjobs, Keejob, and We Work Remotely
+- Read selected job postings from the configured job source
 - Read your uploaded CV
 - Compare your skills with job requirements
-- Generate a tailored CV using Groq
-- Generate a personalized cover letter using Groq
+- Generate a tailored CV
+- Generate a personalized cover letter
 - Submit an application only after your approval
 
 **Commands:**
-- `/jobs Python` — Search Keejob and select a job
+- `/jobs Python` — Search job sources and select a result
 - `/match` — Compare your CV with the selected job
 - `/generate cv` — Generate a tailored CV draft
 - `/generate letter` — Generate a cover letter draft
@@ -69,7 +82,7 @@ Welcome! I'm your **CV-tailoring agent**.
 - `/status` — Show session status
 - `/files` — Show generated files
 
-Upload your CV as a `.md` or `.txt` file.
+Upload your CV as a `.md`, `.txt`, or text-based `.pdf` file.
 
 **Important:** Generating documents does not submit an application.
 Any submission requires a separate explicit approval.
@@ -81,76 +94,48 @@ Any submission requires a separate explicit approval.
 # ============================================================
 
 def _fake_model():
-    from agent.demo_model import DemoModel
-    return DemoModel()
+    response = {
+        "type": "final",
+        "content": (
+            "Offline mode is active. Use `/jobs Python` to select a fixture job, "
+            "then upload your CV and use `/match`."
+        ),
+    }
+    return FakeModel([response] * MAX_STEPS_PER_SESSION)
 
 
 def _build_model():
-
-    model_name = os.environ.get(
-        "CV_AGENT_MODEL", "fake"
-    ).strip().lower()
-
-    if model_name == "groq":
-
+    provider = model_provider(default="fake")
+    if provider == "fake":
+        return _fake_model(), None
+    if provider == "groq":
         try:
-            from agent.budget import BudgetTracker
-            from agent.groq_model import GroqModel
+            return OpenAIModel(provider="groq"), None
+        except (EnvironmentError, ImportError) as exc:
+            return None, str(exc)
+        except Exception:
+            return None, "Groq initialization failed. Check GROQ_API_KEY and GROQ_MODEL, then restart Chainlit."
+    if provider != "openai":
+        return _fake_model(), (
+            "Set CV_AGENT_MODEL=openai or groq for real operation, or CV_AGENT_MODEL=fake "
+            "for offline mode. Using offline mode."
+        )
 
-            if not os.environ.get("GROQ_API_KEY"):
-                return (
-                    _fake_model(),
-                    "GROQ_API_KEY is missing. "
-                    "Using demonstration mode.",
-                )
+    if not os.environ.get("OPENAI_API_KEY", "").strip():
+        return _fake_model(), (
+            "Set OPENAI_API_KEY and restart Chainlit to enable OpenAI. Using offline mode."
+        )
 
-            budget_limit = float(
-                os.environ.get(
-                    "GROQ_API_BUDGET_USD", "0"
-                )
-            )
-
-            if budget_limit <= 0:
-                return (
-                    _fake_model(),
-                    "Groq budget must be greater than zero. "
-                    "Using demonstration mode.",
-                )
-
-            budget = BudgetTracker(
-                limit_usd=budget_limit
-            )
-
-            return GroqModel(budget=budget), None
-
-        except Exception as exc:
-            return (
-                _fake_model(),
-                f"Groq initialization failed: {exc}. "
-                "Using demonstration mode.",
-            )
-
-    if model_name == "openai":
-
-        if not os.environ.get("OPENAI_API_KEY"):
-            return (
-                _fake_model(),
-                "OpenAI key missing. "
-                "Using demonstration mode.",
-            )
-
-        try:
-            from agent.model import OpenAIModel
-            return OpenAIModel(), None
-
-        except Exception as exc:
-            return (
-                _fake_model(),
-                f"OpenAI unavailable: {exc}. "
-                "Using demonstration mode.",
-            )
-
-    return _fake_model(), None
+    model_id = os.environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
+    try:
+        return OpenAIModel(model=model_id), None
+    except ImportError as exc:
+        return _fake_model(), f"{exc}. Using offline mode."
+    except Exception:
+        return _fake_model(), (
+            "OpenAI initialization failed. Check OPENAI_API_KEY and OPENAI_MODEL, "
+            "then restart Chainlit. Using offline mode."
+        )
 
 
 # ============================================================
@@ -192,6 +177,12 @@ async def on_chat_start():
 
     # Reuse the existing model for document generation.
     cl.user_session.set("generation_model", model)
+    chat_storage_id = uuid4().hex
+    cl.user_session.set("chat_storage_id", chat_storage_id)
+    cl.user_session.set(
+        "draft_dir", Path(SANDBOX_DIR) / "output" / ".sessions" / chat_storage_id
+    )
+    cl.user_session.set("message_lock", asyncio.Lock())
 
     if warning:
         await cl.Message(
@@ -311,7 +302,7 @@ async def on_chat_end():
         )
         checkpoint.submit_decision(False)
 
-    session_id = cl.user_session.get("id")
+    session_id = cl.user_session.get("chat_storage_id")
 
     if session_id:
         delete_session_cv(session_id)
@@ -359,8 +350,15 @@ async def _ask_approval(review_text: str) -> bool:
 
 
 # ============================================================
-# Keejob search and Firecrawl extraction
+# Job search and posting extraction
 # ============================================================
+
+_JOB_SOURCES = {
+    "tanitjobs": "Tanitjobs",
+    "keejob": "Keejob",
+    "weworkremotely": "We Work Remotely",
+}
+
 
 async def _handle_job_search(query: str) -> None:
 
@@ -380,57 +378,42 @@ async def _handle_job_search(query: str) -> None:
         ).send()
         return
 
+    groq = model_provider() == "groq"
+    try:
+        live = web_mode() == "live"
+    except ValueError as exc:
+        await cl.Message(content=str(exc)).send()
+        return
+    key_name = "GROQ_API_KEY" if groq else "OPENAI_API_KEY"
+    if live and not os.environ.get(key_name, "").strip():
+        await cl.Message(content=f"Set {key_name} and restart Chainlit to use live job search.").send()
+        return
+
     from agent.tools.search import find_jobs
-    from agent.tools.keejob_client import search_keejob
-
-    class _KeejobDiscoveryClient:
-
-        def search(
-            self,
-            query: str,
-            site: str,
-        ) -> list[dict]:
-
-            if site != "keejob":
-                return []
-
-            return search_keejob(
-                query=query,
-                max_results=5,
-            )
 
     await cl.Message(
-        content=f"🔎 Searching Keejob for **{query}**..."
+        content=f"?? Searching Tanitjobs, Keejob, and We Work Remotely for **{query}**..."
     ).send()
 
-    try:
-        result = await asyncio.to_thread(
-            find_jobs,
-            query,
-            "keejob",
-            _client=_KeejobDiscoveryClient(),
-        )
+    results = await asyncio.gather(
+        *(asyncio.to_thread(find_jobs, query, site) for site in _JOB_SOURCES),
+        return_exceptions=True,
+    )
+    jobs = []
+    unavailable = []
+    source_errors = []
+    for site, result in zip(_JOB_SOURCES, results):
+        if isinstance(result, Exception) or "error" in result:
+            unavailable.append(_JOB_SOURCES[site])
+            reason = result["message"] if isinstance(result, dict) else "Search failed."
+            source_errors.append(f"{_JOB_SOURCES[site]} - {reason}")
+        else:
+            jobs.extend(result.get("jobs", [])[:5])
 
-    except Exception as exc:
-        await cl.Message(
-            content=f"Job discovery failed: {exc}"
-        ).send()
-        return
-
-    if "error" in result:
-        await cl.Message(
-            content=(
-                "Job discovery failed: "
-                + str(
-                    result.get(
-                        "message", "Unknown error"
-                    )
-                )
-            )
-        ).send()
-        return
-
-    jobs = result.get("jobs", [])[:5]
+    if unavailable:
+        detail = "Search unavailable for " + ", ".join(unavailable) + "."
+        detail += "\n\n" + "\n\n".join(source_errors)
+        await cl.Message(content=detail).send()
 
     if not jobs:
         await cl.Message(
@@ -442,11 +425,12 @@ async def _handle_job_search(query: str) -> None:
     # Display results
     # --------------------------------------------------------
 
-    lines = ["## Keejob job results", ""]
+    lines = ["## Job search results", ""]
 
     for index, job in enumerate(jobs, 1):
         lines.extend([
             f"**{index}. {job['title']}**",
+            f"Source: {_JOB_SOURCES[job['site']]}",
             f"Company: {job['company']}",
             f"Location: {job['location']}",
             f"URL: {job['url']}",
@@ -464,10 +448,10 @@ async def _handle_job_search(query: str) -> None:
     actions = [
         cl.Action(
             name="select_job",
-            payload={"job_id": job["job_id"]},
+            payload={"index": index - 1},
             label=f"Select job {index}",
         )
-        for index, job in enumerate(jobs, 1)
+        for index in range(1, len(jobs) + 1)
     ]
 
     actions.append(
@@ -494,80 +478,61 @@ async def _handle_job_search(query: str) -> None:
         ).send()
         return
 
-    selected_id = selection.get(
-        "payload", {}
-    ).get("job_id")
-
-    selected_job = next(
-        (
-            job for job in jobs
-            if job["job_id"] == selected_id
-        ),
-        None,
-    )
-
-    if selected_job is None:
-        await cl.Message(
-            content="Invalid job selection."
-        ).send()
+    selected_index = selection.get("payload", {}).get("index")
+    if type(selected_index) is not int or not 0 <= selected_index < len(jobs):
+        await cl.Message(content="Invalid job selection.").send()
         return
+
+    selected_job = jobs[selected_index]
 
     from agent.sites import url_belongs_to_site
 
     if not url_belongs_to_site(
         selected_job["url"],
-        "keejob",
+        selected_job["site"],
     ):
         await cl.Message(
             content="Invalid or unauthorized job URL."
         ).send()
         return
 
-    cl.user_session.set(
-        "selected_job", selected_job
-    )
-    cl.user_session.set(
-        "selected_job_description", None
-    )
-    cl.user_session.set(
-        "selected_job_markdown", None
-    )
-
-    # Clear stale document references when changing jobs.
-    cl.user_session.set("generated_cv", None)
-    cl.user_session.set("generated_cover_letter", None)
+    if live and not os.environ.get("FIRECRAWL_API_KEY", "").strip():
+        await cl.Message(
+            content="Set FIRECRAWL_API_KEY and restart Chainlit to read live job postings."
+        ).send()
+        return
 
     await cl.Message(
         content=(
             f"✅ **Selected job:** {selected_job['title']}\n\n"
             f"**Company:** {selected_job['company']}\n\n"
             f"**URL:** {selected_job['url']}\n\n"
-            "Extracting the description with Firecrawl..."
+            "Reading the job description..."
         )
     ).send()
 
     # --------------------------------------------------------
-    # Firecrawl extraction
+    # Posting extraction
     # --------------------------------------------------------
 
-    from agent.tools.clients import FirecrawlPostingClient
+    from agent.tools.reads import fetch_job_posting, read_job_posting
 
     try:
         extraction = await asyncio.to_thread(
-            FirecrawlPostingClient().fetch,
+            fetch_job_posting,
             selected_job["url"],
         )
 
     except Exception as exc:
         await cl.Message(
-            content=f"Firecrawl extraction failed: {exc}"
+            content=f"Job posting could not be read: {exc}"
         ).send()
         return
 
     if "error" in extraction:
         await cl.Message(
             content=(
-                "Firecrawl extraction failed: "
+                "Job posting could not be read: "
                 + str(
                     extraction.get(
                         "message", "Unknown error"
@@ -578,34 +543,21 @@ async def _handle_job_search(query: str) -> None:
         return
 
     markdown = extraction.get("markdown", "")
+    token = JOB_POSTING_OVERRIDE.set((selected_job["url"], markdown))
+    try:
+        posting = read_job_posting(selected_job["url"])
+    finally:
+        JOB_POSTING_OVERRIDE.reset(token)
 
-    if not isinstance(markdown, str):
-        markdown = ""
-
-    marker = "## Description de l'annonce"
-
-    if marker not in markdown:
-        await cl.Message(
-            content=(
-                "Firecrawl returned content, but the "
-                "job description section was not found."
-            )
-        ).send()
+    if "error" in posting:
+        await cl.Message(content=posting["message"]).send()
         return
 
-    job_description = markdown.split(
-        marker, 1
-    )[1]
-
-    job_description = job_description.split(
-        "\nPartager", 1
-    )[0].strip()
-
-    if not job_description:
-        await cl.Message(
-            content="The extracted job description is empty."
-        ).send()
-        return
+    job_description = posting["text"]
+    selected_job = {**selected_job, "job_id": posting["job_id"]}
+    cl.user_session.set("selected_job", selected_job)
+    cl.user_session.set("generated_cv", None)
+    cl.user_session.set("generated_cover_letter", None)
 
     cl.user_session.set(
         "selected_job_description",
@@ -618,7 +570,7 @@ async def _handle_job_search(query: str) -> None:
 
     await cl.Message(
         content=(
-            "✅ **Firecrawl extraction successful!**\n\n"
+            "✅ **Job posting ready**\n\n"
             f"### {selected_job['title']}\n\n"
             f"**Company:** {selected_job['company']}\n\n"
             f"**Job ID:** {selected_job['job_id']}\n\n"
@@ -634,7 +586,7 @@ async def _handle_job_search(query: str) -> None:
 
 
 # ============================================================
-# Direct CV-to-job matching (NO GROQ)
+# Direct CV-to-job matching
 # ============================================================
 
 async def _handle_skill_match() -> None:
@@ -666,7 +618,7 @@ async def _handle_skill_match() -> None:
     if not cv_path:
         await cl.Message(
             content=(
-                "Upload your `.md` or `.txt` CV first. "
+                "Upload your `.md`, `.txt`, or text-based `.pdf` CV first. "
                 "Attach the actual file, not only its name."
             )
         ).send()
@@ -681,7 +633,7 @@ async def _handle_skill_match() -> None:
 
     url = selected_job.get("url", "")
 
-    if not url_belongs_to_site(url, "keejob"):
+    if not url_belongs_to_site(url, selected_job["site"]):
         await cl.Message(
             content="The selected job URL is not authorized."
         ).send()
@@ -821,7 +773,7 @@ async def _handle_skill_match() -> None:
 # NEW: Groq document generation
 # ============================================================
 
-async def _handle_generate(kind: str) -> None:
+async def _handle_generate(kind: str, *, shorten: bool = False) -> None:
     """
     Generate and save one draft document.
 
@@ -853,16 +805,6 @@ async def _handle_generate(kind: str) -> None:
         ).send()
         return
 
-    if os.environ.get(
-        "CV_AGENT_MODEL", "fake"
-    ).strip().lower() != "groq":
-        await cl.Message(
-            content=(
-                "Document generation requires Groq mode."
-            )
-        ).send()
-        return
-
     selected_job = cl.user_session.get(
         "selected_job"
     )
@@ -876,6 +818,10 @@ async def _handle_generate(kind: str) -> None:
     model = cl.user_session.get(
         "generation_model"
     )
+
+    if model is None:
+        await cl.Message(content="Groq is unavailable. Check GROQ_API_KEY and GROQ_MODEL.").send()
+        return
 
     if (
         not isinstance(selected_job, dict)
@@ -897,22 +843,20 @@ async def _handle_generate(kind: str) -> None:
         ).send()
         return
 
-    from agent.groq_model import GroqModel
     from agent.sites import url_belongs_to_site
 
-    if not isinstance(model, GroqModel):
-        await cl.Message(
-            content=(
-                "Groq is not initialized. "
-                "Check the API key and budget configuration."
-            )
-        ).send()
-        return
+    previous_letter = None
+    if shorten:
+        path = cl.user_session.get("generated_cover_letter")
+        if not path or not Path(path).is_file():
+            await cl.Message(content="Generate the cover letter first with `/generate letter`.").send()
+            return
+        previous_letter = Path(path).read_text(encoding="utf-8")
 
     job_url = selected_job.get("url", "")
 
     if not url_belongs_to_site(
-        job_url, "keejob"
+        job_url, selected_job["site"]
     ):
         await cl.Message(
             content="Selected job URL is not authorized."
@@ -931,9 +875,10 @@ async def _handle_generate(kind: str) -> None:
         else "cover letter"
     )
 
+    action = "Shortening the" if shorten else "Generating a"
     await cl.Message(
         content=(
-            f"Generating a {document_name} draft for "
+            f"{action} {document_name} draft for "
             f"**{selected_job.get('company', '')}**.\n\n"
             "The document will be saved for review only."
         )
@@ -955,10 +900,11 @@ async def _handle_generate(kind: str) -> None:
 
         try:
             return generate_document(
-                model=model,
+                model=None if isinstance(model, FakeModel) else model,
                 job_url=job_url,
                 job_id=job_id,
                 kind=kind,
+                previous_letter=previous_letter,
             )
 
         finally:
@@ -1006,12 +952,14 @@ async def _handle_generate(kind: str) -> None:
     # Display generated document
     # --------------------------------------------------------
 
+    heading = "Revised" if shorten else "Generated"
+    filename = Path(result["path"]).name
     await cl.Message(
         content=(
-            f"## Generated {document_name.title()}\n\n"
+            f"## {heading} {document_name.title()}\n\n"
             f"{result.get('text', '')}\n\n"
             "---\n\n"
-            f"**Saved:** `{result.get('path', '')}`\n\n"
+            f"**Saved:** `{filename}`\n\n"
             "**Draft only — not submitted.**\n\n"
             "Review the document carefully to verify "
             "that every skill, qualification, and "
@@ -1026,6 +974,19 @@ async def _handle_generate(kind: str) -> None:
 
 @cl.on_message
 async def on_message(message: cl.Message):
+    if cl.user_session.get("approval_pending", False):
+        await cl.Message(content=APPROVAL_PENDING_REPLY).send()
+        return
+
+    async with cl.user_session.get("message_lock"):
+        token = DRAFT_DIR_OVERRIDE.set(cl.user_session.get("draft_dir"))
+        try:
+            await _handle_message(message)
+        finally:
+            DRAFT_DIR_OVERRIDE.reset(token)
+
+
+async def _handle_message(message: cl.Message):
 
     text = (message.content or "").strip()
 
@@ -1078,13 +1039,15 @@ async def on_message(message: cl.Message):
     if uploaded:
 
         try:
-            with open(
-                uploaded[0].path, "rb"
-            ) as file:
-                data = file.read()
+            try:
+                with open(uploaded[0].path, "rb") as file:
+                    data = file.read(MAX_PDF_BYTES + 1)
+            except OSError:
+                raise CvUploadError("The attachment could not be read. Please upload it again.") from None
 
-            cv_path = save_session_cv(
-                cl.user_session.get("id"),
+            cv_path = await asyncio.to_thread(
+                save_session_cv,
+                cl.user_session.get("chat_storage_id"),
                 uploaded[0].name,
                 data,
             )
@@ -1135,9 +1098,20 @@ async def on_message(message: cl.Message):
         await _handle_generate(kind)
         return
 
+    if re.fullmatch(
+        r"(?:please\s+)?(?:make (?:the|my) cover letter shorter|shorten (?:the|my) cover letter)[.!]?",
+        text, re.IGNORECASE,
+    ):
+        await _handle_generate("cover_letter", shorten=True)
+        return
+
     # --------------------------------------------------------
     # 7. Normal Groq / ReAct workflow
     # --------------------------------------------------------
+
+    if cl.user_session.get("generation_model") is None:
+        await cl.Message(content="Groq is unavailable. Check GROQ_API_KEY and GROQ_MODEL.").send()
+        return
 
     session: Session = cl.user_session.get(
         "session"
@@ -1503,7 +1477,7 @@ async def _handle_slash(
             content=(
                 f"{status}\n\n"
                 f"Workflow job: **{job_id or 'none'}**\n\n"
-                f"Selected Keejob job: **{selected_title}**\n\n"
+                f"Selected job: **{selected_title}**\n\n"
                 f"CV uploaded: **{'Yes' if cv_path else 'No'}**"
             )
         ).send()
@@ -1514,18 +1488,20 @@ async def _handle_slash(
 
     elif command == "files":
 
-        files = get_output_files()
+        draft_dir = cl.user_session.get("draft_dir")
+        files = get_output_files(draft_dir)
 
         if files:
 
-            names = "\n".join(
-                f"- `{filename}`"
-                for filename in files
-            )
-
-            await cl.Message(
-                content="Generated files:\n" + names
-            ).send()
+            lines = ["Generated files:"]
+            for filename in files:
+                path = draft_dir / filename
+                if path.is_file() and path.resolve().is_relative_to(draft_dir.resolve()):
+                    lines.extend([
+                        f"### {filename}",
+                        render_untrusted(path.read_text(encoding="utf-8"), max_chars=20_000),
+                    ])
+            await cl.Message(content="\n\n".join(lines)).send()
 
         else:
 

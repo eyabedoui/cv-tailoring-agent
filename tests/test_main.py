@@ -246,3 +246,15 @@ def test_fake_walkthrough_cover_letter_path_matches_save_tailored_cv(tmp_path):
         f"cover_letter_path in FAKE_WALKTHROUGH_RESPONSES has filename {expected_name!r} "
         f"but save_tailored_cv writes {actual_name!r}"
     )
+
+
+@pytest.mark.parametrize("args", [[], ["--model", "groq"]])
+def test_cli_groq_missing_key_is_actionable(tmp_path, monkeypatch, capsys, args):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CV_AGENT_MODEL", "openai" if args else "groq")
+    monkeypatch.setenv("OPENAI_API_KEY", "unused")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        agent_main(args)
+    assert exc.value.code == 2
+    assert "GROQ_API_KEY" in capsys.readouterr().err

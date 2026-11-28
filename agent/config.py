@@ -7,6 +7,7 @@ API credentials must be stored in .env, never in this file.
 """
 
 import os
+from contextvars import ContextVar
 
 
 # ============================================================
@@ -58,10 +59,27 @@ API_BUDGET_USD = float(
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 
-GROQ_MODEL = os.environ.get(
-    "GROQ_MODEL",
-    "openai/gpt-oss-20b",
-)
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
+GROQ_MODEL = os.environ.get("GROQ_MODEL") or DEFAULT_GROQ_MODEL
+MODEL_PROVIDER_OVERRIDE: ContextVar[str | None] = ContextVar("model_provider", default=None)
+
+
+def model_provider(default: str = "openai") -> str:
+    value = MODEL_PROVIDER_OVERRIDE.get() or os.environ.get("CV_AGENT_MODEL", "")
+    return value.strip().lower() or default
+
+
+def groq_model_id() -> str:
+    return os.environ.get("GROQ_MODEL", "").strip() or DEFAULT_GROQ_MODEL
+
+
+def web_mode() -> str:
+    if model_provider() == "groq":
+        if os.environ.get("WEB_MODE", "live").strip().lower() != "live":
+            raise ValueError("Groq job discovery and posting extraction require WEB_MODE=live.")
+        return "live"
+    return os.environ.get("WEB_MODE", "fake").strip().lower()
+
 
 # Groq pricing must be configured separately from OpenAI.
 # Zero means pricing has not yet been configured.
