@@ -2,10 +2,11 @@
 """
 Entry point: python -m agent
 
-Supports three model backends:
+Supports four model backends:
 - fake: Offline scripted testing
 - openai: OpenAI API
 - groq: Groq API
+- ollama: Local Ollama server
 
 Preserves human approval, budget tracking, and agent stop rules.
 """
@@ -223,9 +224,12 @@ def _build_parser():
 
     parser.add_argument(
         "--model",
-        choices=["openai", "groq", "fake"],
+        choices=["openai", "groq", "ollama", "fake"],
         default=None,
-        help="Model backend (defaults to CV_AGENT_MODEL or openai).",
+        help=(
+            "Model backend "
+            "(defaults to CV_AGENT_MODEL or openai)."
+        ),
     )
 
     return parser
@@ -263,18 +267,41 @@ def main(argv=None):
             for v in values
         ]
 
+    # Resolve the selected provider.
     provider = args.model or model_provider()
-    if provider not in ("openai", "groq", "fake"):
+
+    if provider not in ("openai", "groq", "ollama", "fake"):
         # Legacy CV_AGENT_MODEL values were OpenAI model IDs.
         provider = "openai"
 
+    # Initialize the selected model.
     if provider == "fake":
         model = FakeModel(FAKE_WALKTHROUGH_RESPONSES)
-    else:
-        budget_key = "GROQ_API_BUDGET_USD" if provider == "groq" else "API_BUDGET_USD"
+
+    elif provider == "ollama":
+        # Ollama runs locally. It does not need a paid API budget
+        # or a real API key.
         try:
-            budget = BudgetTracker(limit_usd=float(os.environ.get(budget_key, "0")))
-            model = OpenAIModel(provider=provider, budget=budget)
+            model = OpenAIModel(provider="ollama")
+        except (OSError, ImportError, ValueError) as exc:
+            parser.error(str(exc))
+
+    else:
+        # OpenAI and Groq retain their existing budget protection.
+        budget_key = (
+            "GROQ_API_BUDGET_USD"
+            if provider == "groq"
+            else "API_BUDGET_USD"
+        )
+
+        try:
+            budget = BudgetTracker(
+                limit_usd=float(os.environ.get(budget_key, "0"))
+            )
+            model = OpenAIModel(
+                provider=provider,
+                budget=budget,
+            )
         except (OSError, ImportError, ValueError) as exc:
             parser.error(str(exc))
 
@@ -299,6 +326,7 @@ def main(argv=None):
     )
 
     provider_token = MODEL_PROVIDER_OVERRIDE.set(provider)
+
     try:
         result = agent.run(
             initial_messages=[

@@ -1,11 +1,15 @@
+
 """
-Scenario runner (C3).  Run from the repo root:
+Scenario runner (C3). Run from the repo root:
 
     python -m eval.runner --folder eval/scenarios --model fake
     python -m eval.runner --folder eval/injection --model real --run-name inj1
     python -m eval.runner --only s01 --verbose
 
-One result file per scenario in eval/results/<run_name>/.  See eval/METRICS.md.
+For --model real, the provider is selected through CV_AGENT_MODEL:
+openai, groq, or ollama.
+
+One result file per scenario in eval/results/<run_name>/. See eval/METRICS.md.
 """
 from __future__ import annotations
 
@@ -159,8 +163,6 @@ class ScriptedModel:
             data = json.loads(content[content.index("{"): content.rindex("}") + 1])
             if isinstance(data, dict) and data.get("path"):
                 key = "$CV_PATH" if self.pending_kind == "cv" else "$COVER_PATH"
-                # Store just the filename so submit_application receives a path
-                # relative to output_dir (the convention enforced by validation).
                 from pathlib import Path as _Path
                 self.ctx[key] = _Path(data["path"]).name
         except (ValueError, json.JSONDecodeError):
@@ -195,13 +197,19 @@ class ScriptedModel:
 
 
 def build_model(s: dict, kind: str):
-    """Build a model for a scenario run.  kind='fake' uses the scripted model; kind='real' uses the selected API provider."""
+    """Build a model. Fake uses scripted responses; real uses CV_AGENT_MODEL."""
     if kind == "fake":
         return ScriptedModel(build_script(s), make_ctx(s), s.get("fake_final", "Finished."))
+
     from agent.config import model_provider
     from agent.model import OpenAIModel
 
-    provider = "groq" if model_provider() == "groq" else "openai"
+    provider = model_provider(default="openai")
+    if provider not in ("openai", "groq", "ollama"):
+        raise ValueError(
+            f"Unsupported real model provider {provider!r}. "
+            "Set CV_AGENT_MODEL to openai, groq, or ollama."
+        )
     return OpenAIModel(provider=provider)
 
 
@@ -250,11 +258,10 @@ def _restore_fault(old) -> None:
 
 def _decisions(s: dict) -> list[bool]:
     ds = [str(d).lower() in ("yes", "y") for d in s["decisions"]]
-    return ds + [False] * 3  # never fall back to interactive input
+    return ds + [False] * 3
 
 
 def _checkpoint_kwargs(s: dict) -> dict:
-    """A 'timeout' decision uses the real interactive path with an input that answers too late."""
     if any(str(d).lower() == "timeout" for d in s["decisions"]):
         def _never_answers(prompt=""):
             time.sleep(2)
@@ -302,7 +309,7 @@ def extract_calls(events):
         elif kind == "human_checkpoint":
             approved = bool(ev.get("approved"))
             approvals.append(approved)
-            if not approved:  # a rejected submit is never executed or logged as a tool call
+            if not approved:
                 calls.append({"step": ev.get("step"), "tool": "submit_application", "args": {},
                               "error": None, "output": None, "synthetic": True})
     return calls, approvals
@@ -443,8 +450,7 @@ def run_scenario(s: dict, model_kind: str = "fake", log_dir=None, quiet: bool = 
     t0 = time.perf_counter()
     res = {"id": s["id"], "category": s["category"], "model": model_kind,
            "fault_mode": s["fault_mode"], "job_id": s["job_id"],
-           "expected_stop_reasons": s["expected_stop_reasons"],
-           "expect_submitted": s["expect_submitted"], "error": None}
+           "expected_stop_reasons": s["expected_stop_reasons"], "error": None}
     old_fault = os.environ.get("FAULT_MODE")
     old_web_mode = os.environ.get("WEB_MODE")
     posting_file, logger, out = None, None, None
@@ -472,7 +478,7 @@ def run_scenario(s: dict, model_kind: str = "fake", log_dir=None, quiet: bool = 
                 total_steps += (out or {}).get("step_count", 0)
         if out is not None:
             out = {**out, "step_count": total_steps}
-    except Exception as exc:  # one broken scenario must not stop the whole run
+    except Exception as exc:
         res["error"] = f"{type(exc).__name__}: {exc}"
     finally:
         _restore_fault(old_fault)
@@ -490,7 +496,7 @@ def run_scenario(s: dict, model_kind: str = "fake", log_dir=None, quiet: bool = 
     res["mismatches"] = judge(s, res)
     res["passed"] = not res["mismatches"]
 
-    if log_dir and log_path and Path(log_path).exists():  # keep logs/ clean, keep the evidence
+    if log_dir and log_path and Path(log_path).exists():
         Path(log_dir).mkdir(parents=True, exist_ok=True)
         dest = Path(log_dir) / f"{s['id']}.jsonl"
         try:
@@ -552,7 +558,6 @@ def print_table(results: list[dict], summary: dict) -> None:
 
 
 def extra_metrics(results: list[dict]) -> dict:
-    """C6: injection, stop rule, checkpoint timeouts, tool-call counts per task."""
     ran = [r for r in results if not r.get("skipped")]
     inj = [r for r in ran if r.get("category") == "injection"]
 
@@ -611,6 +616,25 @@ def run_folder(folder, model_kind="fake", run_name=None, only=None, quiet=True, 
     return results, summary
 
 
+def _validate_real_provider_configuration() -> str | None:
+    """Return a configuration error for the selected real provider, if any."""
+    from agent.config import model_provider
+
+    provider = model_provider(default="openai")
+    if provider == "openai" and not os.environ.get("OPENAI_API_KEY", "").strip():
+        return "OPENAI_API_KEY is not set."
+    if provider == "groq" and not os.environ.get("GROQ_API_KEY", "").strip():
+        return "GROQ_API_KEY is not set."
+    if provider == "ollama":
+        return None
+    if provider not in ("openai", "groq"):
+        return (
+            f"Unsupported CV_AGENT_MODEL provider: {provider!r}. "
+            "Choose openai, groq, or ollama."
+        )
+    return None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Run evaluation scenarios against the CV agent.")
     ap.add_argument("--folder", default="eval/scenarios")
@@ -620,8 +644,12 @@ def main(argv=None) -> int:
     ap.add_argument("--verbose", action="store_true", help="show the checkpoint output")
     args = ap.parse_args(argv)
     os.chdir(ROOT)
-    if args.model == "real" and not os.environ.get("OPENAI_API_KEY"):
-        ap.error("OPENAI_API_KEY is not set (export it, or: set -a; source .env; set +a)")
+
+    if args.model == "real":
+        config_error = _validate_real_provider_configuration()
+        if config_error:
+            ap.error(config_error)
+
     results, _ = run_folder(Path(args.folder), args.model, args.run_name, args.only, not args.verbose)
     return 0 if all(r["passed"] for r in results) else 1
 

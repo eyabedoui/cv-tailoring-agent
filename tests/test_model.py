@@ -1,6 +1,5 @@
-
 """
-Tests for agent/model.py (OpenAI adapter) and helpers.
+Tests for agent/model.py (OpenAI-compatible adapters) and helpers.
 """
 
 import sys
@@ -54,10 +53,12 @@ class _FakeOpenAIModule:
     APIConnectionError = _FakeAPIConnectionError
     APITimeoutError = _FakeAPITimeoutError
     InternalServerError = _FakeInternalServerError
-    APIStatusError = type('APIStatusError', (Exception,), {})
+    APIStatusError = type("APIStatusError", (Exception,), {})
 
     class OpenAI:
-        def __init__(self, api_key=None):
+        def __init__(self, api_key=None, base_url=None):
+            self.api_key = api_key
+            self.base_url = base_url
             self.chat = mock.MagicMock()
 
 
@@ -912,7 +913,7 @@ def test_missing_pricing_blocks_paid_request():
 
 
 # ---------------------------------------------------------------------------
-# NEW: Step 7.34 - Actual API cost settlement tests
+# Step 7.34 - Actual API cost settlement tests
 # ---------------------------------------------------------------------------
 
 def test_successful_request_settles_actual_cost(monkeypatch):
@@ -1048,43 +1049,287 @@ def test_missing_usage_retains_budget_reservation(monkeypatch):
     mock_client.chat.completions.create.assert_called_once()
 
 
+# ---------------------------------------------------------------------------
+# Groq integration tests
+# ---------------------------------------------------------------------------
+
 def test_groq_uses_its_endpoint_model_and_key(monkeypatch):
     from agent.config import GROQ_BASE_URL
 
     monkeypatch.setenv("OPENAI_API_KEY", "not-this-key")
     monkeypatch.setenv("GROQ_MODEL", "test-groq-model")
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
+
     with pytest.raises(EnvironmentError, match="GROQ_API_KEY"):
         OpenAIModel(provider="groq")
 
-    monkeypatch.setenv("GROQ_API_KEY", "synthetic-groq-key")
+    monkeypatch.setenv(
+        "GROQ_API_KEY",
+        "synthetic-groq-key",
+    )
+
     factory = mock.Mock()
-    monkeypatch.setattr(_FAKE_OPENAI, "OpenAI", factory)
+    monkeypatch.setattr(
+        _FAKE_OPENAI,
+        "OpenAI",
+        factory,
+    )
+
     model = OpenAIModel(provider="groq")
-    factory.assert_called_once_with(api_key="synthetic-groq-key", base_url=GROQ_BASE_URL)
+
+    factory.assert_called_once_with(
+        api_key="synthetic-groq-key",
+        base_url=GROQ_BASE_URL,
+    )
 
     create = factory.return_value.chat.completions.create
+
     create.side_effect = [
-        _make_response('{"type":"tool_call","tool_name":"read_master_cv","arguments":{}}'),
-        _make_response('{"type":"final","content":"A draft"}'),
+        _make_response(
+            '{"type":"tool_call","tool_name":"read_master_cv","arguments":{}}'
+        ),
+        _make_response(
+            '{"type":"final","content":"A draft"}'
+        ),
         _FakeAuthenticationError("synthetic provider error"),
     ]
-    assert model.call_model([], [])["tool_name"] == "read_master_cv"
-    assert model.call_model([], [])["content"] == "A draft"
+
+    assert (
+        model.call_model([], [])["tool_name"]
+        == "read_master_cv"
+    )
+
+    assert (
+        model.call_model([], [])["content"]
+        == "A draft"
+    )
+
     assert create.call_args.kwargs["model"] == "test-groq-model"
-    assert create.call_args.kwargs["response_format"] == {"type": "json_object"}
-    with pytest.raises(ModelUnavailableError, match="Groq.*GROQ_API_KEY"):
+
+    assert (
+        create.call_args.kwargs["response_format"]
+        == {"type": "json_object"}
+    )
+
+    with pytest.raises(
+        ModelUnavailableError,
+        match="Groq.*GROQ_API_KEY",
+    ):
         model.call_model([], [])
 
 
 def test_groq_retries_provider_json_validation_error():
     client = mock.MagicMock()
-    error = _FakeBadRequestError("Groq rejected generated JSON")
+
+    error = _FakeBadRequestError(
+        "Groq rejected generated JSON"
+    )
     error.code = "json_validate_failed"
+
     client.chat.completions.create.side_effect = [
         error,
-        _make_response('{"type":"final","content":"A draft"}'),
+        _make_response(
+            '{"type":"final","content":"A draft"}'
+        ),
     ]
-    model = OpenAIModel(client=client, provider="groq")
+
+    model = OpenAIModel(
+        client=client,
+        provider="groq",
+    )
+
     assert model.call_model([], [])["content"] == "A draft"
     assert client.chat.completions.create.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# Ollama integration tests
+# ---------------------------------------------------------------------------
+
+def test_ollama_uses_local_endpoint_model_and_dummy_key(monkeypatch):
+    from agent import config
+
+    monkeypatch.setenv(
+        "OLLAMA_MODEL",
+        "test-qwen-model",
+    )
+    monkeypatch.setenv(
+        "OLLAMA_BASE_URL",
+        "http://localhost:11434/v1",
+    )
+    monkeypatch.delenv(
+        "OLLAMA_API_KEY",
+        raising=False,
+    )
+
+    # The model adapter reads the URL from agent.config.
+    monkeypatch.setattr(
+        config,
+        "OLLAMA_BASE_URL",
+        "http://localhost:11434/v1",
+    )
+
+    factory = mock.Mock()
+
+    monkeypatch.setattr(
+        _FAKE_OPENAI,
+        "OpenAI",
+        factory,
+    )
+
+    model = OpenAIModel(provider="ollama")
+
+    factory.assert_called_once_with(
+        api_key="ollama",
+        base_url="http://localhost:11434/v1",
+    )
+
+    assert model.provider == "ollama"
+    assert model.provider_name == "Ollama"
+    assert model.model_id == "test-qwen-model"
+    assert model.budget is None
+
+
+def test_ollama_uses_default_model_when_environment_is_missing(
+    monkeypatch,
+):
+    from agent.config import DEFAULT_OLLAMA_MODEL
+
+    monkeypatch.delenv(
+        "OLLAMA_MODEL",
+        raising=False,
+    )
+
+    model = OpenAIModel(
+        client=mock.MagicMock(),
+        provider="ollama",
+    )
+
+    assert model.model_id == DEFAULT_OLLAMA_MODEL
+
+
+def test_ollama_sends_json_response_format_and_token_limit():
+    from agent.config import MODEL_MAX_TOKENS
+
+    client = mock.MagicMock()
+    client.chat.completions.create.return_value = _ok_response()
+
+    model = OpenAIModel(
+        client=client,
+        provider="ollama",
+    )
+
+    result = model.call_model([], [])
+
+    kwargs = client.chat.completions.create.call_args.kwargs
+
+    assert result["type"] == "final"
+    assert kwargs["model"] == model.model_id
+    assert kwargs["max_completion_tokens"] == MODEL_MAX_TOKENS
+    assert kwargs["response_format"] == {
+        "type": "json_object",
+    }
+
+
+def test_ollama_does_not_require_api_key(monkeypatch):
+    monkeypatch.delenv(
+        "OLLAMA_API_KEY",
+        raising=False,
+    )
+
+    factory = mock.Mock()
+
+    monkeypatch.setattr(
+        _FAKE_OPENAI,
+        "OpenAI",
+        factory,
+    )
+
+    model = OpenAIModel(provider="ollama")
+
+    assert model.provider == "ollama"
+    assert model.key_name is None
+
+    factory.assert_called_once()
+
+
+def test_ollama_ignores_paid_api_budget():
+    from agent.budget import BudgetTracker
+
+    client = mock.MagicMock()
+    client.chat.completions.create.return_value = _ok_response()
+
+    budget = BudgetTracker(0.0)
+
+    model = OpenAIModel(
+        client=client,
+        budget=budget,
+        provider="ollama",
+    )
+
+    result = model.call_model([], [])
+
+    assert result["type"] == "final"
+    assert model.budget is None
+
+    # Ollama is local; the paid-provider budget must not block it.
+    client.chat.completions.create.assert_called_once()
+
+
+def test_ollama_connection_error_gives_local_server_guidance(
+    monkeypatch,
+):
+    from agent.config import MAX_RETRIES_PER_TOOL
+
+    client = mock.MagicMock()
+
+    client.chat.completions.create.side_effect = (
+        _FakeAPIConnectionError("connection refused")
+    )
+
+    monkeypatch.setattr(
+        "agent.model._sleep",
+        lambda _: None,
+    )
+
+    model = OpenAIModel(
+        client=client,
+        provider="ollama",
+    )
+
+    with pytest.raises(
+        ModelUnavailableError,
+        match="Ollama is unavailable",
+    ) as exc_info:
+        model.call_model([], [])
+
+    message = str(exc_info.value)
+
+    assert "OLLAMA_BASE_URL" in message
+    assert "OLLAMA_MODEL" in message
+
+    assert (
+        client.chat.completions.create.call_count
+        == MAX_RETRIES_PER_TOOL + 1
+    )
+
+
+def test_ollama_authentication_error_has_local_server_message():
+    client = mock.MagicMock()
+
+    client.chat.completions.create.side_effect = (
+        _FakeAuthenticationError("authentication failed")
+    )
+
+    model = OpenAIModel(
+        client=client,
+        provider="ollama",
+    )
+
+    with pytest.raises(
+        ModelUnavailableError,
+        match="Ollama rejected the request",
+    ):
+        model.call_model([], [])
+
+    client.chat.completions.create.assert_called_once()

@@ -9,6 +9,7 @@ Models:
     CV_AGENT_MODEL=fake
     CV_AGENT_MODEL=openai
     CV_AGENT_MODEL=groq
+    CV_AGENT_MODEL=ollama
 """
 
 import asyncio
@@ -74,27 +75,48 @@ def _fake_model():
 
 def _build_model():
     provider = model_provider(default="fake")
+
     if provider == "fake":
         return _fake_model(), None
+
+    if provider == "ollama":
+        # Ollama runs locally and does not require an OpenAI API key.
+        # Do not silently fall back to fake mode if it is unavailable.
+        try:
+            return OpenAIModel(provider="ollama"), None
+        except (EnvironmentError, ImportError, ValueError) as exc:
+            return None, f"Ollama initialization failed: {exc}"
+        except Exception:
+            return None, (
+                "Ollama initialization failed. Check that Ollama is running "
+                "and verify OLLAMA_BASE_URL and OLLAMA_MODEL, then restart Chainlit."
+            )
+
     if provider == "groq":
         try:
             return OpenAIModel(provider="groq"), None
         except (EnvironmentError, ImportError) as exc:
             return None, str(exc)
         except Exception:
-            return None, "Groq initialization failed. Check GROQ_API_KEY and GROQ_MODEL, then restart Chainlit."
+            return None, (
+                "Groq initialization failed. Check GROQ_API_KEY and GROQ_MODEL, "
+                "then restart Chainlit."
+            )
+
     if provider != "openai":
         return _fake_model(), (
-            "Set CV_AGENT_MODEL=openai or groq for real operation, or CV_AGENT_MODEL=fake "
-            "for offline mode. Using offline mode."
+            "Set CV_AGENT_MODEL to fake, openai, groq, or ollama. "
+            "Using offline mode."
         )
 
     if not os.environ.get("OPENAI_API_KEY", "").strip():
         return _fake_model(), (
-            "Set OPENAI_API_KEY and restart Chainlit to enable OpenAI. Using offline mode."
+            "Set OPENAI_API_KEY and restart Chainlit to enable OpenAI. "
+            "Using offline mode."
         )
 
     model_id = os.environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
+
     try:
         return OpenAIModel(model=model_id), None
     except ImportError as exc:
@@ -314,15 +336,31 @@ async def _handle_job_search(query: str) -> None:
         ).send()
         return
 
-    groq = model_provider() == "groq"
+    provider = model_provider()
+    groq = provider == "groq"
+
     try:
         live = web_mode() == "live"
     except ValueError as exc:
         await cl.Message(content=str(exc)).send()
         return
+
+    # Live browser-based search is not part of the initial Ollama integration.
+    if live and provider == "ollama":
+        await cl.Message(
+            content=(
+                "Live job search is not yet configured for the Ollama provider. "
+                "Set WEB_MODE=fake for fixture-based job search."
+            )
+        ).send()
+        return
+
     key_name = "GROQ_API_KEY" if groq else "OPENAI_API_KEY"
+
     if live and not os.environ.get(key_name, "").strip():
-        await cl.Message(content=f"Set {key_name} and restart Chainlit to use live job search.").send()
+        await cl.Message(
+            content=f"Set {key_name} and restart Chainlit to use live job search."
+        ).send()
         return
 
     from agent.tools.search import find_jobs
@@ -337,9 +375,11 @@ async def _handle_job_search(query: str) -> None:
         *(asyncio.to_thread(find_jobs, query, site) for site in _JOB_SOURCES),
         return_exceptions=True,
     )
+
     jobs = []
     unavailable = []
     source_errors = []
+
     for site, result in zip(_JOB_SOURCES, results):
         if isinstance(result, Exception) or "error" in result:
             unavailable.append(_JOB_SOURCES[site])
@@ -597,7 +637,7 @@ async def _handle_skill_match() -> None:
 
 
 # ============================================================
-# NEW: Groq document generation
+# Document generation
 # ============================================================
 
 async def _handle_generate(kind: str, *, shorten: bool = False) -> None:
@@ -647,7 +687,12 @@ async def _handle_generate(kind: str, *, shorten: bool = False) -> None:
     )
 
     if model is None:
-        await cl.Message(content="Groq is unavailable. Check GROQ_API_KEY and GROQ_MODEL.").send()
+        await cl.Message(
+            content=(
+                "The configured model is unavailable. "
+                "Check your model provider configuration and restart Chainlit."
+            )
+        ).send()
         return
 
     if (
@@ -673,10 +718,13 @@ async def _handle_generate(kind: str, *, shorten: bool = False) -> None:
     from agent.sites import url_belongs_to_site
 
     previous_letter = None
+
     if shorten:
         path = cl.user_session.get("generated_cover_letter")
         if not path or not Path(path).is_file():
-            await cl.Message(content="Generate the cover letter first with `/generate letter`.").send()
+            await cl.Message(
+                content="Generate the cover letter first with `/generate letter`."
+            ).send()
             return
         previous_letter = Path(path).read_text(encoding="utf-8")
 
@@ -703,6 +751,7 @@ async def _handle_generate(kind: str, *, shorten: bool = False) -> None:
     )
 
     action = "Shortening the" if shorten else "Generating a"
+
     await cl.Message(
         content=(
             f"{action} {document_name} draft for "
@@ -715,7 +764,10 @@ async def _handle_generate(kind: str, *, shorten: bool = False) -> None:
     # Run generation with uploaded CV and selected posting
     # --------------------------------------------------------
 
-    publish("status", text="Generating tailored CV..." if kind == "cv" else "Preparing cover letter...")
+    publish(
+        "status",
+        text="Generating tailored CV..." if kind == "cv" else "Preparing cover letter...",
+    )
 
     def run_generation():
 
@@ -782,7 +834,10 @@ async def _handle_generate(kind: str, *, shorten: bool = False) -> None:
     # --------------------------------------------------------
 
     publish(
-        "draft", job=selected_job, kind_name=kind, filename=Path(result["path"]).name,
+        "draft",
+        job=selected_job,
+        kind_name=kind,
+        filename=Path(result["path"]).name,
         text=result["text"],
     )
 
@@ -861,7 +916,9 @@ async def _handle_message(message):
                 with open(uploaded[0].path, "rb") as file:
                     data = file.read(MAX_PDF_BYTES + 1)
             except OSError:
-                raise CvUploadError("The attachment could not be read. Please upload it again.") from None
+                raise CvUploadError(
+                    "The attachment could not be read. Please upload it again."
+                ) from None
 
             cv_path = await asyncio.to_thread(
                 save_session_cv,
@@ -874,7 +931,11 @@ async def _handle_message(message):
                 "cv_path", str(cv_path)
             )
 
-            active_workspace.get().uploaded(uploaded[0].name, data, Path(cv_path))
+            active_workspace.get().uploaded(
+                uploaded[0].name,
+                data,
+                Path(cv_path),
+            )
 
             # Clear document references when the CV changes.
             cl.user_session.set("generated_cv", None)
@@ -926,11 +987,16 @@ async def _handle_message(message):
         return
 
     # --------------------------------------------------------
-    # 7. Normal Groq / ReAct workflow
+    # 7. Normal agent workflow
     # --------------------------------------------------------
 
     if cl.user_session.get("generation_model") is None:
-        await cl.Message(content="Groq is unavailable. Check GROQ_API_KEY and GROQ_MODEL.").send()
+        await cl.Message(
+            content=(
+                "The configured model is unavailable. "
+                "Check your model provider configuration and restart Chainlit."
+            )
+        ).send()
         return
 
     session: Session = cl.user_session.get(
@@ -1314,13 +1380,19 @@ async def _handle_slash(
         if files:
 
             lines = ["Generated files:"]
+
             for filename in files:
                 path = draft_dir / filename
+
                 if path.is_file() and path.resolve().is_relative_to(draft_dir.resolve()):
                     lines.extend([
                         f"### {filename}",
-                        render_untrusted(path.read_text(encoding="utf-8"), max_chars=20_000),
+                        render_untrusted(
+                            path.read_text(encoding="utf-8"),
+                            max_chars=20_000,
+                        ),
                     ])
+
             await cl.Message(content="\n\n".join(lines)).send()
 
         else:
