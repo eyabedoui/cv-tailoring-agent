@@ -5,3 +5,5 @@ chainlit>=2.0
 flask>=3.0
 browser-use>=1.0
 firecrawl-py>=4.0
+aiosqlite
+sqlalchemy[asyncio]
