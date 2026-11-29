@@ -1,0 +1,25 @@
+# Render blueprint: one container, free plan, replay mode by default.
+services:
+  - type: web
+    name: cv-tailoring-agent
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: WEB_MODE
+        value: replay
+      - key: CV_AGENT_MODEL
+        value: fake
+      - key: OWN_SITE_BASE_URL
+        value: http://127.0.0.1:5000
+      - key: CHAINLIT_AUTH_SECRET
+        generateValue: true      # random value created by Render
+      - key: CHAT_USERNAME
+        value: nouha
+      - key: CHAT_PASSWORD
+        sync: false              # typed in the Render dashboard, never committed
+      # Only for live mode (leave unset in replay):
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: FIRECRAWL_API_KEY
+        sync: false
