@@ -1,0 +1,19 @@
+# Render Blueprint: reproduces the public deployment from this repository.
+# Secrets are never stored here: sync:false means "enter the value in the dashboard".
+services:
+  - type: web
+    name: cv-tailoring-agent
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: WEB_MODE
+        value: replay
+      - key: CV_AGENT_MODEL
+        value: fake
+      - key: APP_USERNAME
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
+      - key: CHAINLIT_AUTH_SECRET
+        generateValue: true
