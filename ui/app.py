@@ -16,10 +16,11 @@ import concurrent.futures
 import contextvars
 import os
 import re
-from uuid import uuid4
 from pathlib import Path
 
-import chainlit as cl
+from chainlit import on_chat_start as register_chat_start
+
+from ui.workflow_ui import active_workspace, cl, publish
 
 from agent.chat_checkpoint import ChatCheckpoint
 from agent.config import (
@@ -34,7 +35,6 @@ from agent.fake_model import FakeModel
 from agent.cv_upload import (
     CvUploadError,
     MAX_PDF_BYTES,
-    delete_session_cv,
     save_session_cv,
 )
 from agent.logger import AgentLogger
@@ -55,38 +55,6 @@ from ui.logic import (
     parse_slash_command,
     render_untrusted,
 )
-
-
-# ============================================================
-# Welcome
-# ============================================================
-
-_WELCOME = """
-Welcome! I'm your **CV-tailoring agent**.
-
-**What I can do:**
-- Search Tanitjobs, Keejob, and We Work Remotely
-- Read selected job postings from the configured job source
-- Read your uploaded CV
-- Compare your skills with job requirements
-- Generate a tailored CV
-- Generate a personalized cover letter
-- Submit an application only after your approval
-
-**Commands:**
-- `/jobs Python` — Search job sources and select a result
-- `/match` — Compare your CV with the selected job
-- `/generate cv` — Generate a tailored CV draft
-- `/generate letter` — Generate a cover letter draft
-- `/new` — Start a new task
-- `/status` — Show session status
-- `/files` — Show generated files
-
-Upload your CV as a `.md`, `.txt`, or text-based `.pdf` file.
-
-**Important:** Generating documents does not submit an application.
-Any submission requires a separate explicit approval.
-"""
 
 
 # ============================================================
@@ -170,18 +138,14 @@ if (
 # Chat initialization
 # ============================================================
 
-@cl.on_chat_start
+# Chainlit's CLI requires a lifecycle callback even with a custom frontend.
+@register_chat_start
 async def on_chat_start():
 
     model, warning = _build_model()
 
     # Reuse the existing model for document generation.
     cl.user_session.set("generation_model", model)
-    chat_storage_id = uuid4().hex
-    cl.user_session.set("chat_storage_id", chat_storage_id)
-    cl.user_session.set(
-        "draft_dir", Path(SANDBOX_DIR) / "output" / ".sessions" / chat_storage_id
-    )
     cl.user_session.set("message_lock", asyncio.Lock())
 
     if warning:
@@ -279,34 +243,6 @@ async def on_chat_start():
     cl.user_session.set("checkpoint", checkpoint)
     cl.user_session.set("loop", loop)
 
-    await cl.Message(
-        content=_WELCOME
-    ).send()
-
-
-# ============================================================
-# Chat cleanup
-# ============================================================
-
-@cl.on_chat_end
-async def on_chat_end():
-
-    checkpoint = cl.user_session.get("checkpoint")
-    pending = cl.user_session.get(
-        "approval_pending", False
-    )
-
-    if checkpoint and pending:
-        cl.user_session.set(
-            "approval_pending", False
-        )
-        checkpoint.submit_decision(False)
-
-    session_id = cl.user_session.get("chat_storage_id")
-
-    if session_id:
-        delete_session_cv(session_id)
-
 
 # ============================================================
 # Approval dialog
@@ -316,7 +252,7 @@ async def _ask_approval(review_text: str) -> bool:
 
     safe_review = render_untrusted(
         review_text,
-        max_chars=2000,
+        max_chars=24000,
     )
 
     response = await cl.AskActionMessage(
@@ -391,6 +327,8 @@ async def _handle_job_search(query: str) -> None:
 
     from agent.tools.search import find_jobs
 
+    publish("status", text="Searching job platforms...")
+
     await cl.Message(
         content=f"?? Searching Tanitjobs, Keejob, and We Work Remotely for **{query}**..."
     ).send()
@@ -421,70 +359,10 @@ async def _handle_job_search(query: str) -> None:
         ).send()
         return
 
-    # --------------------------------------------------------
-    # Display results
-    # --------------------------------------------------------
+    publish("jobs", jobs=jobs)
 
-    lines = ["## Job search results", ""]
 
-    for index, job in enumerate(jobs, 1):
-        lines.extend([
-            f"**{index}. {job['title']}**",
-            f"Source: {_JOB_SOURCES[job['site']]}",
-            f"Company: {job['company']}",
-            f"Location: {job['location']}",
-            f"URL: {job['url']}",
-            "",
-        ])
-
-    await cl.Message(
-        content="\n".join(lines)
-    ).send()
-
-    # --------------------------------------------------------
-    # Job selection
-    # --------------------------------------------------------
-
-    actions = [
-        cl.Action(
-            name="select_job",
-            payload={"index": index - 1},
-            label=f"Select job {index}",
-        )
-        for index in range(1, len(jobs) + 1)
-    ]
-
-    actions.append(
-        cl.Action(
-            name="cancel_job_selection",
-            payload={},
-            label="Cancel",
-        )
-    )
-
-    selection = await cl.AskActionMessage(
-        content="**Which job would you like to select?**",
-        actions=actions,
-        timeout=180,
-        raise_on_timeout=False,
-    ).send()
-
-    if (
-        not selection
-        or selection.get("name") != "select_job"
-    ):
-        await cl.Message(
-            content="Job selection cancelled."
-        ).send()
-        return
-
-    selected_index = selection.get("payload", {}).get("index")
-    if type(selected_index) is not int or not 0 <= selected_index < len(jobs):
-        await cl.Message(content="Invalid job selection.").send()
-        return
-
-    selected_job = jobs[selected_index]
-
+async def _select_job(selected_job, live):
     from agent.sites import url_belongs_to_site
 
     if not url_belongs_to_site(
@@ -514,6 +392,8 @@ async def _handle_job_search(query: str) -> None:
     # --------------------------------------------------------
     # Posting extraction
     # --------------------------------------------------------
+
+    publish("status", text="Reading job description...")
 
     from agent.tools.reads import fetch_job_posting, read_job_posting
 
@@ -568,21 +448,7 @@ async def _handle_job_search(query: str) -> None:
         markdown,
     )
 
-    await cl.Message(
-        content=(
-            "✅ **Job posting ready**\n\n"
-            f"### {selected_job['title']}\n\n"
-            f"**Company:** {selected_job['company']}\n\n"
-            f"**Job ID:** {selected_job['job_id']}\n\n"
-            "### Job description\n\n"
-            f"{job_description[:5000]}\n\n"
-            "---\n\n"
-            "The selected job description is ready "
-            "for CV matching and tailoring.\n\n"
-            "Type `/match` after uploading your CV.\n\n"
-            "**No application has been submitted.**"
-        )
-    ).send()
+    publish("selected", job=selected_job, description=job_description)
 
 
 # ============================================================
@@ -638,6 +504,8 @@ async def _handle_skill_match() -> None:
             content="The selected job URL is not authorized."
         ).send()
         return
+
+    publish("status", text="Analyzing your CV and comparing skills...")
 
     def run_matching():
 
@@ -723,50 +591,9 @@ async def _handle_skill_match() -> None:
 
     job = result["job"]
     matching = result["matching"]
-
-    matched = matching.get("matched", [])
-    missing = matching.get("missing", [])
-    score = matching.get("score")
-
-    if not isinstance(matched, list):
-        matched = []
-
-    if not isinstance(missing, list):
-        missing = []
-
-    score_text = (
-        f"{score:.1%}"
-        if isinstance(score, (int, float))
-        else "Not available"
-    )
-
-    matched_text = (
-        "\n".join(
-            f"- {skill}" for skill in matched
-        )
-        if matched else "- None"
-    )
-
-    missing_text = (
-        "\n".join(
-            f"- {skill}" for skill in missing
-        )
-        if missing else "- None"
-    )
-
-    await cl.Message(
-        content=(
-            "## CV–Job Matching Results\n\n"
-            f"**Job:** {job.get('title', selected_job.get('title', ''))}\n\n"
-            f"**Company:** {job.get('company', selected_job.get('company', ''))}\n\n"
-            f"**Match score:** {score_text}\n\n"
-            "### Matching skills\n\n"
-            f"{matched_text}\n\n"
-            "### Missing skills\n\n"
-            f"{missing_text}\n\n"
-            "**No documents generated or applications submitted.**"
-        )
-    ).send()
+    publish("match", job=selected_job, matching=matching if job.get("requirements") else {
+        "matched": [], "missing": [], "score": None,
+    })
 
 
 # ============================================================
@@ -888,6 +715,8 @@ async def _handle_generate(kind: str, *, shorten: bool = False) -> None:
     # Run generation with uploaded CV and selected posting
     # --------------------------------------------------------
 
+    publish("status", text="Generating tailored CV..." if kind == "cv" else "Preparing cover letter...")
+
     def run_generation():
 
         cv_token = CV_PATH_OVERRIDE.set(
@@ -952,28 +781,17 @@ async def _handle_generate(kind: str, *, shorten: bool = False) -> None:
     # Display generated document
     # --------------------------------------------------------
 
-    heading = "Revised" if shorten else "Generated"
-    filename = Path(result["path"]).name
-    await cl.Message(
-        content=(
-            f"## {heading} {document_name.title()}\n\n"
-            f"{result.get('text', '')}\n\n"
-            "---\n\n"
-            f"**Saved:** `{filename}`\n\n"
-            "**Draft only — not submitted.**\n\n"
-            "Review the document carefully to verify "
-            "that every skill, qualification, and "
-            "experience is accurate."
-        )
-    ).send()
+    publish(
+        "draft", job=selected_job, kind_name=kind, filename=Path(result["path"]).name,
+        text=result["text"],
+    )
 
 
 # ============================================================
 # Main Chainlit message handler
 # ============================================================
 
-@cl.on_message
-async def on_message(message: cl.Message):
+async def on_message(message):
     if cl.user_session.get("approval_pending", False):
         await cl.Message(content=APPROVAL_PENDING_REPLY).send()
         return
@@ -986,7 +804,7 @@ async def on_message(message: cl.Message):
             DRAFT_DIR_OVERRIDE.reset(token)
 
 
-async def _handle_message(message: cl.Message):
+async def _handle_message(message):
 
     text = (message.content or "").strip()
 
@@ -1055,6 +873,8 @@ async def _handle_message(message: cl.Message):
             cl.user_session.set(
                 "cv_path", str(cv_path)
             )
+
+            active_workspace.get().uploaded(uploaded[0].name, data, Path(cv_path))
 
             # Clear document references when the CV changes.
             cl.user_session.set("generated_cv", None)
@@ -1523,3 +1343,9 @@ async def _handle_slash(
                 "`/generate cv`, or `/generate letter`."
             )
         ).send()
+
+
+# Register the workspace on the Chainlit server.
+from ui.workspace import install_workspace
+
+install_workspace(on_chat_start, on_message, _select_job, _ask_approval)

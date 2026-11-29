@@ -182,6 +182,30 @@ python -m sandbox seed
 
 The setup command installs the browser requirements. The seed command initializes the sandbox with fictional job postings.
 
+### Run the CareerPilot workspace
+
+Start the existing Chainlit server from the repository root.
+
+```bash
+python -m chainlit run ui/app.py
+```
+
+Open the URL printed by Chainlit. The default screen is the CareerPilot workspace.
+For local fixtures, seed the sandbox and set `CV_AGENT_MODEL=fake` and `WEB_MODE=fake` before starting Chainlit.
+See `.env.example` for live-provider settings.
+
+CareerPilot serves local frontend assets from `ui/web` and reuses the existing
+Chainlit workflow handlers. Conversation history, documents and saved jobs are
+stored in SQLite under `sandbox/workspaces`. A signed-in account owns its records.
+When login is disabled, records belong to a private browser cookie; use a separate
+browser profile for a different candidate. Keep the workspace directory private
+and back it up if candidate data needs to survive a host replacement.
+
+Workspace approvals are one-time, in-memory actions. Run one Chainlit server
+process for this local workspace. The application tracker records approved
+submissions in owner-specific storage through the simulated portal. The
+standalone Flask fixture portal is still available for legacy sandbox workflows.
+
 ### 3. Configure Environment Variables
 
 Create a local `.env` file:

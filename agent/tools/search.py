@@ -179,6 +179,7 @@ def find_jobs(query: str, site: str, _client: SearchClient | None = None) -> dic
             "url":     str(item.get("url",     "")),
             "site":    site,
             "snippet": str(item.get("snippet", ""))[:240],
+            **({"employment_type": str(item["employment_type"])[:60]} if item.get("employment_type") else {}),
         })
 
     # --- usage log (live mode only) ---

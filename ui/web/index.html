@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="description" content="A private career workspace for your job search, CV and applications.">
+  <title>CareerPilot</title>
+  <link rel="icon" href="/career/assets/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/career/assets/style.css">
+  <script src="/career/assets/app.js" type="module"></script>
+</head>
+<body>
+  <div class="shell" id="shell">
+    <button class="scrim" id="scrim" aria-label="Close sidebar"></button>
+    <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
+      <div class="brand">
+        <img src="/career/assets/logo.svg" width="36" height="36" alt="">
+        <span><strong>CareerPilot</strong><small>Career workspace</small></span>
+        <button class="icon-button sidebar-close" id="sidebar-close" aria-label="Collapse sidebar"><i data-lucide="panel-left-close"></i></button>
+      </div>
+      <button class="new-button" id="new"><i data-lucide="plus"></i> New conversation</button>
+      <nav class="navigation" id="navigation">
+        <button data-page="assistant" class="active"><i data-lucide="message-square"></i> AI Assistant</button>
+        <button data-page="documents"><i data-lucide="files"></i> My Documents</button>
+        <button data-page="jobs"><i data-lucide="bookmark"></i> Saved Jobs</button>
+        <button data-page="applications"><i data-lucide="layout-list"></i> Application Tracker</button>
+      </nav>
+      <div class="history">
+        <div class="history-heading"><span>Conversations</span><button class="icon-button" id="search-toggle" aria-label="Search conversations"><i data-lucide="search"></i></button></div>
+        <label id="search-box" class="search-box" hidden><i data-lucide="search"></i><input id="history-search" placeholder="Search conversations" aria-label="Search conversations" type="search"></label>
+        <div id="history"></div>
+      </div>
+      <div class="sidebar-footer">
+        <button id="settings"><i data-lucide="settings"></i> Settings</button>
+        <button id="theme"><i data-lucide="sun"></i> <span>Light mode</span></button>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-title">
+          <button class="icon-button sidebar-open" id="sidebar-open" aria-label="Open sidebar" aria-controls="sidebar" aria-expanded="false"><i data-lucide="panel-left-open"></i></button>
+          <i data-lucide="message-square" id="page-icon"></i><span id="page-title">AI Assistant</span>
+        </div>
+        <div id="context-label" class="context-label"></div>
+      </header>
+      <section id="assistant" class="assistant" aria-label="AI Assistant">
+        <div class="chat-scroll" id="chat-scroll">
+          <section id="welcome" class="welcome">
+            <div class="welcome-mark"><i data-lucide="sparkles"></i></div>
+            <h1>Your next career move.</h1>
+            <p>Find opportunities. Tailor your CV. Apply with confidence.</p>
+            <div class="action-grid" id="actions"></div>
+          </section>
+          <div id="messages" class="messages" aria-live="polite"></div>
+          <div id="activity" class="activity" aria-live="polite" hidden></div>
+        </div>
+        <div class="composer-area">
+          <form id="composer" class="composer">
+            <div id="file-chip" class="file-chip" hidden></div>
+            <textarea id="prompt" aria-label="Message CareerPilot" placeholder="Ask anything about your career move..." rows="1"></textarea>
+            <div class="composer-tools">
+              <button type="button" id="attach" class="attachment-button"><i data-lucide="paperclip"></i> Upload CV</button>
+              <button type="submit" class="send" id="send" aria-label="Send message"><i data-lucide="arrow-up"></i></button>
+              <button type="button" class="send stop" id="stop" aria-label="Stop generation" hidden><i data-lucide="square"></i></button>
+            </div>
+          </form>
+          <p class="composer-note">Review generated drafts before applying.</p>
+        </div>
+      </section>
+      <section id="page" class="page" aria-label="Workspace content" hidden></section>
+      <input type="file" id="file" accept=".pdf,.txt,.md" hidden>
+    </main>
+  </div>
+  <dialog id="dialog" class="dialog">
+    <div class="dialog-header"><h2 id="dialog-title"></h2><button class="icon-button" id="dialog-close" aria-label="Close dialog"><i data-lucide="x"></i></button></div>
+    <div id="dialog-body"></div>
+  </dialog>
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

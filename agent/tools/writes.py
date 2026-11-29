@@ -27,10 +27,13 @@ _portal: Portal | None = None
 
 # Chainlit sets a server-generated directory for all writes in the chat.
 DRAFT_DIR_OVERRIDE: ContextVar[Path | None] = ContextVar("draft_dir_override", default=None)
+PRIVATE_SIMULATED_PORTAL: ContextVar[Portal | None] = ContextVar("private_simulated_portal", default=None)
 
 
 def _get_portal() -> Portal:
     global _portal
+    if private_portal := PRIVATE_SIMULATED_PORTAL.get():
+        return private_portal
     if _portal is None:
         _portal = Portal()
     return _portal
@@ -128,7 +131,10 @@ def submit_application(
             )
 
     # WEB_MODE=live or explicit submit client: submit via browser
-    mode = os.environ.get("WEB_MODE", "fake").lower().strip()
+    mode = (
+        "fake" if PRIVATE_SIMULATED_PORTAL.get() is not None
+        else os.environ.get("WEB_MODE", "fake").lower().strip()
+    )
     if draft_dir is not None and (mode == "live" or _submit_client is not None):
         return make_error(
             INVALID_ARGUMENTS,

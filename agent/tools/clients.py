@@ -291,6 +291,7 @@ class BrowserSearchClient:
             title: str = ""
             company: str = ""
             location: str = ""
+            employment_type: str = ""
             url: str = ""
             snippet: str = ""
 
@@ -301,7 +302,7 @@ class BrowserSearchClient:
         task = (
             f"Navigate to {start_url} and search for public job listings matching {query!r}. "
             "Collect matching listings directly if the current page shows them. Return up to "
-            "10 jobs with titles, companies, locations, short snippets, and absolute URLs "
+            "10 jobs with titles, companies, locations, employment types when shown, short snippets, and absolute URLs "
             "from actual posting links. Resolve relative hrefs against the current page. "
             "Return structured results as soon as the listing data is visible. "
             "Do not sign in, open application forms, or submit anything. "
@@ -366,6 +367,7 @@ class BrowserSearchClient:
                 "title": job.title,
                 "company": job.company,
                 "location": job.location,
+                **({"employment_type": job.employment_type} if getattr(job, "employment_type", "") else {}),
                 "url": job.url,
                 "site": site,
                 "snippet": job.snippet,
