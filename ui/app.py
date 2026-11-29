@@ -7,6 +7,8 @@ Model selection via CV_AGENT_MODEL env var:
   "fake"   — scripted walkthrough, no API key required (default)
   "openai" — real OpenAI model, requires OPENAI_API_KEY
 
+Login: CHAT_USERNAME / CHAT_PASSWORD environment variables (see ui/auth.py).
+
 Chat history (ChatGPT-style sidebar) needs:
   - CHAINLIT_AUTH_SECRET in .env   (run: chainlit create-secret)
   - sandbox/state/chat_history.db  (run: python3 scripts/init_db.py)
@@ -25,6 +27,7 @@ from agent.chat_checkpoint import ChatCheckpoint
 from agent.config import CHECKPOINT_TIMEOUT_SECONDS
 from agent.logger import AgentLogger
 from agent.session import Session
+from ui.auth import check_credentials
 from ui.logic import (
     APPROVAL_PENDING_REPLY,
     format_status_line,
@@ -66,7 +69,9 @@ def get_data_layer():
 
 @cl.password_auth_callback
 def auth_callback(username: str, password: str):
-    if (username, password) == ("asma", "change-me"):  # choose your own
+    # Credentials come from CHAT_USERNAME / CHAT_PASSWORD (see ui/auth.py).
+    # Nothing is hard-coded here; if CHAT_PASSWORD is unset, nobody can log in.
+    if check_credentials(username, password):
         return cl.User(identifier=username)
     return None
 
