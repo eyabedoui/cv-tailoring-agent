@@ -29,3 +29,14 @@ def test_start_script_requires_login_variables():
 def test_dockerignore_excludes_env():
     text = (ROOT / ".dockerignore").read_text(encoding="utf-8")
     assert ".env" in text
+
+
+def test_render_blueprint_is_safe():
+    text = (ROOT / "render.yaml").read_text(encoding="utf-8")
+    assert not KEY_PATTERN.search(text), "key-like string in render.yaml"
+    # Safe defaults: replay mode and the scripted model.
+    assert "value: replay" in text and "value: fake" in text
+    # Login secrets must be entered in the dashboard, never written in the file.
+    for var in ("APP_USERNAME", "APP_PASSWORD"):
+        block = text.split(f"key: {var}")[1].split("- key:")[0]
+        assert "sync: false" in block and "value:" not in block

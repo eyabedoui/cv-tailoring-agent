@@ -24,8 +24,9 @@ web come from the GitHub Pages address.
 | `APP_USERNAME`, `APP_PASSWORD` | yes | Chat login. `start.sh` refuses to start without them |
 | `CHAINLIT_AUTH_SECRET` | yes | Signs login sessions. Generate: `python -c "import secrets; print(secrets.token_hex(32))"` |
 | `WEB_MODE` | no | `replay` (default in the image), `live` or `fake` |
-| `CV_AGENT_MODEL` | no | `fake` (default, scripted, no spend) or `openai` |
+| `CV_AGENT_MODEL` | no | `fake` (default, scripted, no spend), `openai`, `groq` or `ollama` |
 | `OPENAI_API_KEY` | live only | Needed when `CV_AGENT_MODEL=openai` or `WEB_MODE=live` |
+| `GROQ_API_KEY` | live only | Needed when `CV_AGENT_MODEL=groq` |
 | `FIRECRAWL_API_KEY` | live only | Needed for live page reading |
 | `API_BUDGET_USD` | no | Spending guard in `agent/config.py`; 0 blocks paid calls |
 | `PORT` | no | Public port, default 7860 |
@@ -47,7 +48,7 @@ Without Docker: `ALLOW_NO_AUTH=1 sh start.sh` starts the same two processes.
 
 1. Choose a host that runs a container or a Python app. Check the free-tier memory (headless Chromium needs
    some) and whether the service sleeps when idle.
-2. Point it at this repository's `Dockerfile` and set the public port to the value of `PORT`.
+2. Or use the Blueprint in `render.yaml` (Render: New > Blueprint), which sets the safe defaults and asks for the login values in the dashboard. Otherwise point it at this repository's `Dockerfile` and set the public port to the value of `PORT`.
 3. Add the variables above in the host's environment settings.
 4. Keep `WEB_MODE=replay` and `CV_AGENT_MODEL=fake` until the full chat below works. Switch to live only for the
    demo and graded runs.
