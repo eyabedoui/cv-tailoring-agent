@@ -1,0 +1,13 @@
+# Keep secrets, logs and local state out of the image.
+.env
+.env.*
+!.env.example
+logs/
+**/__pycache__/
+*.pyc
+.git/
+.venv/
+sandbox/output/
+sandbox/state/
+sandbox/site/
+.pytest_cache/
