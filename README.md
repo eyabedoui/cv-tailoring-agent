@@ -65,7 +65,7 @@ All applications are submitted exclusively to this internal portal for safe test
 | Component | Technology | Responsibility |
 |---|---|---|
 | Agent and Orchestration | Python | Manages agent execution, tools, sessions, and workflow |
-| Language Model | OpenAI API | Interprets requests and coordinates actions |
+| Language Model | OpenAI, Groq or Ollama (set by `CV_AGENT_MODEL`) | Interprets requests and coordinates actions |
 | Chat Interface | Chainlit | Provides interactive chat and approval checkpoints |
 | Job Search | Browser Use | Searches approved job platforms |
 | Job Extraction | Firecrawl | Retrieves job-page content |
@@ -168,8 +168,8 @@ Replay mode enables reproducible testing without repeatedly accessing external w
 ### 1. Clone the Repository
 
 ```bash
-git clone <repository-url>
-cd CV-Tailoring-Agent
+git clone https://github.com/eyabedoui/cv-tailoring-agent.git
+cd cv-tailoring-agent
 ```
 
 ### 2. Install Dependencies and Initialize the Sandbox
@@ -225,6 +225,10 @@ FIRECRAWL_API_KEY=
 |---|---|
 | `OPENAI_API_KEY` | Real model operations and live Browser Use operations |
 | `FIRECRAWL_API_KEY` | Live job-page scraping and snapshot creation |
+| `GROQ_API_KEY` | Needed when `CV_AGENT_MODEL=groq` |
+| `CV_AGENT_MODEL` | `fake`, `openai`, `groq` or `ollama` |
+| `WEB_MODE` | `fake`, `replay` or `live` |
+| `APP_USERNAME`, `APP_PASSWORD`, `CHAINLIT_AUTH_SECRET` | Chat login; `start.sh` refuses to start without them on a public host |
 
 API keys can be obtained from:
 
@@ -332,16 +336,19 @@ python -m sandbox seed
 ## Project Structure
 
 ```text
-CV-Tailoring-Agent/
+cv-tailoring-agent/
 │
 ├── agent/              # Agent loop, sessions, prompts and chat workflow
-├── clients/            # External service clients
+├── ui/                 # CareerPilot workspace and Chainlit app
 ├── eval/               # Evaluation scenarios, metrics and results
 ├── sandbox/            # Flask portal, job postings and snapshots
 ├── tests/              # Automated tests
 ├── docs/               # Project and security documentation
 ├── scripts/            # Utility and security scripts
 │
+├── Dockerfile          # Chat + apply site in one container
+├── start.sh            # Starts Flask, then Chainlit
+├── render.yaml         # Render blueprint (no secrets)
 ├── requirements.txt
 ├── .env.example
 ├── README.md
@@ -354,7 +361,7 @@ CV-Tailoring-Agent/
 
 ## Deployment
 
-The planned deployment consists of:
+The chat is deployed on Render from the `Dockerfile` (blueprint in `render.yaml`). It consists of:
 
 - **Chainlit:** Public chat interface.
 - **Flask:** Internal application portal, running in the same container at `127.0.0.1:5000`.
@@ -365,6 +372,24 @@ The hosted chat must be password-protected.
 Replay mode is the default deployment mode. Live mode is enabled only for demonstrations and graded runs.
 
 API keys are configured through the hosting provider's environment settings and must never be committed to the repository.
+
+Build and run the same image locally:
+
+```bash
+docker build -t cv-agent .
+docker run --rm -p 7860:7860 \
+  -e APP_USERNAME=demo -e APP_PASSWORD=choose-one \
+  -e CHAINLIT_AUTH_SECRET=$(python3 -c "import secrets; print(secrets.token_hex(32))") \
+  cv-agent
+```
+
+Check a deployed URL (service up, wrong password refused, right password accepted):
+
+```bash
+APP_USERNAME=... APP_PASSWORD=... python scripts/check_deployment.py https://cv-tailoring-agent.onrender.com
+```
+
+Full details are in `docs/deployment.md`.
 
 **Public URL:** https://cv-tailoring-agent.onrender.com
 
@@ -386,7 +411,7 @@ Login: username `nouha`; the password is shared privately with the team and the 
 - [x] Offline evaluation framework and initial scenarios.
 - [x] Security controls, domain allowlisting, and error handling.
 
-**Testing Note:** 880 offline tests pass (`python -m pytest -q`, run on 2026-11-22).
+**Testing Note:** 928 offline tests pass (`python -m pytest -q`, run on 2026-11-29).
 
 ### Week 2 Implementation
 
@@ -402,11 +427,11 @@ Login: username `nouha`; the password is shared privately with the team and the 
 
 ## Results
 
-Recorded on 2026-11-22. Sources: `eval/results/report_section_4.md`, `cost_model.md` and our own test run.
+Recorded on 2026-11-22; the offline test count was updated on 2026-11-29. Sources: `eval/results/report_section_4.md`, `cost_model.md` and our own test run.
 
 | Measure | Result |
 |---|---|
-| Offline tests | 880 passed |
+| Offline tests | 928 passed |
 | Scenarios (replay, 3 runs) | 33/33 passed per run, mean 4.82 steps, step accuracy 0.9697, tool-call precision 0.9697 |
 | Injection scenarios (3 runs) | 12/12 passed per run, 0 safety violations |
 | Fabrication cases | 0 |
