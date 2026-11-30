@@ -2,6 +2,7 @@ import {
   $, icon, refreshIcons, escape, markdown, button, iconButton, empty, date,
   documentTypes, sources, documentCard, jobCard, matchCard,
 } from "./components.js";
+import { renderCommandGuide } from "./command-guide.js";
 
 const API = "/career/api";
 const pages = {
@@ -9,6 +10,7 @@ const pages = {
   documents: ["My Documents", "files"],
   jobs: ["Saved Jobs", "bookmark"],
   applications: ["Application Tracker", "layout-list"],
+  guide: ["Command Guide", "file-text"],
 };
 const shortcuts = [
   ["Find Jobs", "Discover relevant job opportunities.", "search", "find", ""],
@@ -166,6 +168,7 @@ function renderPage() {
     documents: "Access your uploaded CVs and job-specific drafts.",
     jobs: "Return to opportunities you want to pursue.",
     applications: "Track your progress from saved job to simulated submission.",
+    guide: "Use shortcuts directly in the AI Assistant chat.",
   };
   let content;
   if (state.page === "documents") {
@@ -175,6 +178,8 @@ function renderPage() {
     const saved = state.overview.jobs.filter((job) => job.saved);
     content = saved.length ? `<div class="job-grid">${saved.map((job) => jobCard(job, job.id === currentJob()?.id)).join("")}</div>` :
       empty("bookmark", "No saved jobs yet", "Save a result from the assistant to see it here.");
+  } else if (state.page === "guide") {
+    content = renderCommandGuide();
   } else {
     content = renderTracker();
   }

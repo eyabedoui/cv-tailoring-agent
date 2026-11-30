@@ -961,3 +961,29 @@ svg.lucide {
     margin-bottom:18px;
   }
 }
+.command-guide dl {
+  display: grid;
+  grid-template-columns: minmax(0, 12rem) minmax(0, 1fr);
+  gap: 0.65rem 1rem;
+  margin: 0.9rem 0 1.4rem;
+}
+.command-guide dd {
+  margin: 0;
+  color: var(--muted);
+}
+.command-guide code {
+  overflow-wrap: anywhere;
+  color: var(--accent-text);
+}
+.command-guide li + li {
+  margin-top: 0.4rem;
+}
+@media (max-width: 580px) {
+  .command-guide dl {
+    grid-template-columns: 1fr;
+    gap: 0.35rem;
+  }
+  .command-guide dd {
+    margin-bottom: 0.55rem;
+  }
+}
